@@ -650,6 +650,27 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // RDNA 2 hybrid fix:
+        // - In compute shaders, dynamic heap indices use NonUniformResourceIndex=true (fixes
+        //   RX 6000 compute view-heap page faults like 3e28ebd6128bd351).
+        // - In graphics shaders (pixel/mesh/vertex), non-nonuniform dynamic indices use
+        //   WaveReadLaneFirst ahead of the heap clamp (iceboerg00/larp-amd f6954fc).
+        let is_compute = self.threads.is_some() && self.mesh.is_none();
+        let nonuniform = nonuniform
+            || (is_compute
+                && super::lower::compute_nonuniform_heap()
+                && !matches!(index, V::Const(_)));
+        let index = if super::lower::heap_first_lane()
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)

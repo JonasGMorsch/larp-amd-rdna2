@@ -1634,9 +1634,20 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                compute_nonuniform_heap = larp_shader::emit::compute_nonuniform_heap(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
@@ -12249,6 +12260,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 struct Presenter {
+    fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -12425,7 +12437,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, proxy_chain: Option<&IDXGISwapChain3>) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
@@ -12440,7 +12452,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::overlay::perf::frame();
+        crate::overlay::perf::frame(proxy_chain);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12853,6 +12865,9 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            if let Some(proxy) = p.fsr_proxy.as_mut() {
+                proxy.disable(p.swap_chain.as_raw());
+            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -12886,10 +12901,24 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                p.fsr_proxy.as_mut(),
+            )
         {
-            p.meter.frame(p.hwnd);
+            let fsr_chain = p.fsr_proxy.as_ref().filter(|proxy| proxy.is_armed()).map(|_| &p.swap_chain);
+            p.meter.frame(p.hwnd, fsr_chain);
             return Some(false);
+        }
+        if let Some(proxy) = p.fsr_proxy.as_mut() {
+            proxy.disable(p.swap_chain.as_raw());
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -13010,7 +13039,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, None);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -13062,20 +13091,23 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let (swap_chain, fsr_proxy) = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+                    (swap_chain, None)
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    match crate::fsrfg::Proxy::create(&factory, queue, hwnd, &desc) {
+                        Some((chain, proxy)) => (chain, Some(proxy)),
+                        None => (factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast()?, None),
+                    }
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => match crate::fsrfg::Proxy::create(&factory, queue, hwnd, &desc) {
+                    Some((chain, proxy)) => (chain, Some(proxy)),
+                    None => (factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast()?, None),
+                },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -13125,6 +13157,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                fsr_proxy,
                 swap_chain,
                 width,
                 height,

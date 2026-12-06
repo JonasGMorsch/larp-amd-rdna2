@@ -78,6 +78,36 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+
+    #[derive(Clone, Copy)]
+    enum PresentCount {
+        Layer(u64),
+        Proxy(u32),
+    }
+
+    impl PresentCount {
+        fn sample(proxy_chain: Option<&IDXGISwapChain3>) -> Self {
+            if let Some(chain) = proxy_chain {
+                // SAFETY: the presenter holds the live swap chain.
+                if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+                    return Self::Proxy(count);
+                }
+            }
+            Self::Layer(PRESENTS.load(Ordering::Relaxed))
+        }
+
+        fn since(self, previous: Self) -> Option<u64> {
+            match (self, previous) {
+                (Self::Layer(now), Self::Layer(before)) => now.checked_sub(before),
+                (Self::Proxy(now), Self::Proxy(before)) => {
+                    let delta = now.wrapping_sub(before);
+                    (delta <= i32::MAX as u32).then_some(u64::from(delta))
+                }
+                _ => None,
+            }
+        }
+    }
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -108,7 +138,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCount)>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -119,7 +149,7 @@ mod sampler {
 
     /// One of the title's frames reached the host's present (on either
     /// path).
-    pub(crate) fn frame() {
+    pub(crate) fn frame(proxy_chain: Option<&IDXGISwapChain3>) {
         if toggles() % 2 == 0 {
             return;
         }
@@ -158,7 +188,11 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        let count = PresentCount::sample(proxy_chain);
+        if s.presents.back().is_some_and(|&(_, last)| count.since(last).is_none()) {
+            s.presents.clear();
+        }
+        s.presents.push_back((now, count));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -290,7 +324,7 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    c1.since(c0).map(|count| count as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,
             };

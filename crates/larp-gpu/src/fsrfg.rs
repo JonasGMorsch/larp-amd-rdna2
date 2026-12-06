@@ -37,11 +37,13 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
-use crate::ffx::{self, Header, OK, Resource};
+use crate::ffx::{self, Header, OK, OverrideVersion, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -51,6 +53,22 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+
+// FidelityFX DX12 HWND proxy API (PR #18 / FidelityFX SDK).
+const CREATE_SWAP_CHAIN: u64 = 0x30006;
+const WAIT_FOR_PRESENTS: u64 = 0x30007;
+const SWAP_CHAIN_VERSION: u64 = 0x3000b;
+
+#[repr(C)]
+struct SwapChainDesc {
+    header: Header,
+    output: *mut *mut c_void,
+    hwnd: HWND,
+    desc: *const DXGI_SWAP_CHAIN_DESC1,
+    fullscreen_desc: *const c_void,
+    factory: *mut c_void,
+    queue: *mut c_void,
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -293,9 +311,8 @@ impl Context {
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
-    /// Records the generation of the frame before `f`'s picture on `list`;
-    /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// Records configure + prepare on `list`; `proxy` arms AMD's swap-chain callback.
+    fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool) -> Result<u64, String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
@@ -305,12 +322,12 @@ impl Context {
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
+            generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
+            generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
             enabled: true,
             allow_async: false,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-            flags: NO_SWAP_CHAIN,
+            flags: if proxy { 0 } else { NO_SWAP_CHAIN },
             only_generated: false,
             rect,
             frame,
@@ -329,7 +346,7 @@ impl Context {
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
             }),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: if proxy { 0 } else { NO_SWAP_CHAIN },
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -353,6 +370,16 @@ impl Context {
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
+        Ok(frame)
+    }
+
+    /// Records the generation of the frame before `f`'s picture on `list`;
+    /// Err: the call that failed and its code.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let frame = self.prepare(list, f, false)?;
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
@@ -376,5 +403,150 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+/// Called by FidelityFX during presentation. The proxy owns the descriptor;
+/// its generator context is kept alive until its presents have completed.
+unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32 {
+    let mut handle = user;
+    let Some(api) = ffx::api(ffx::Library::Amd) else { return 1 };
+    let result = unsafe { (api.dispatch)(&mut handle, desc) };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!(result, "FSR proxy: first generation callback"));
+    result
+}
+
+#[derive(PartialEq, Eq)]
+struct ProxyKey {
+    size: [u32; 2],
+    render: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: u32,
+}
+
+pub(crate) struct Proxy {
+    handle: ffx::Context,
+    generator: Option<(ProxyKey, Context)>,
+    armed: bool,
+}
+
+// SAFETY: The host presenter serializes access to the proxy. Contexts remain alive
+// across callbacks and are drained before replacement.
+unsafe impl Send for Proxy {}
+
+impl Proxy {
+    pub(crate) fn create(
+        factory: &IDXGIFactory2,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Option<(IDXGISwapChain3, Self)> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        if std::env::var_os("LARP_FSR_PROXY").as_deref() != Some(std::ffi::OsStr::new("1"))
+            || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
+        {
+            return None;
+        }
+        let api = ffx::api(ffx::Library::Amd)?;
+        let versions = ffx::versions(ffx::Library::Amd, CREATE_SWAP_CHAIN);
+        let (id, ver_name) = versions
+            .iter()
+            .find(|(_, name)| name.starts_with("4.0.0"))
+            .or_else(|| versions.first())
+            .cloned()?;
+        let mut version = CreateVersion { header: Header::new(SWAP_CHAIN_VERSION), version: 4 << 22 };
+        let mut provider = OverrideVersion {
+            header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
+            version_id: id,
+        };
+        let mut output = std::ptr::null_mut();
+        let mut request = SwapChainDesc {
+            header: Header { kind: CREATE_SWAP_CHAIN, next: &mut provider.header },
+            output: &mut output,
+            hwnd,
+            desc,
+            fullscreen_desc: std::ptr::null(),
+            factory: factory.as_raw(),
+            queue: queue.as_raw(),
+        };
+        let mut proxy = Self { handle: std::ptr::null_mut(), generator: None, armed: false };
+        // SAFETY: The request and all its pointers remain valid through creation.
+        let result = unsafe { (api.create)(&mut proxy.handle, &mut request.header, std::ptr::null()) };
+        if result != OK || output.is_null() || proxy.handle.is_null() {
+            tracing::warn!(result, version = %ver_name, "FSR proxy: could not create swap chain");
+            return None;
+        }
+        // SAFETY: FidelityFX returns an owned COM reference.
+        let chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
+        let provider = ffx::provider(ffx::Library::Amd, &mut proxy.handle).unwrap_or(ver_name);
+        tracing::info!(%provider, "FSR proxy: AMD swap chain enabled");
+        Some((chain, proxy))
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+        flags: u32,
+    ) -> Result<(), String> {
+        let key = ProxyKey { size: f.size, render: f.render, format: f.format, flags };
+        if self.generator.as_ref().is_none_or(|(current, _)| *current != key) {
+            self.disable(f.swap_chain);
+            let context = Context::make(ffx::Library::Amd, f.size, f.format, f.render, flags)?;
+            tracing::info!(provider = %context.provider, "FSR proxy: generator created");
+            self.generator = Some((key, context));
+        }
+        self.armed = true;
+        self.generator.as_ref().unwrap().1.prepare(list, f, true)?;
+        Ok(())
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub(crate) fn disable(&mut self, swap_chain: *mut c_void) {
+        if !self.armed {
+            return;
+        }
+        let (Some(api), Some((_, generator))) = (ffx::api(ffx::Library::Amd), self.generator.as_ref()) else {
+            return;
+        };
+        let config = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: 0,
+        };
+        let mut generator = generator.handle;
+        // SAFETY: live FidelityFX contexts.
+        unsafe {
+            (api.configure)(&mut generator, &config.header);
+            (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS));
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        if let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !self.handle.is_null()) {
+            // SAFETY: The SDK context must drain and stop calling the generator
+            // before the generator field is dropped.
+            unsafe {
+                (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS));
+                (api.destroy)(&mut self.handle, std::ptr::null());
+            }
+        }
     }
 }
