@@ -102,5 +102,5 @@ The upstream README (setup, troubleshooting, exit codes, controls) is kept in
 - Every author in the table above.
 
 Licensed under **GPL-3.0-or-later**, as upstream. See [LICENSE](LICENSE). The NVIDIA, AMD and
-Microsoft libraries in release packages (`bin\dlss`, `bin\fsr`, `bin\D3D12`) are under their own
-licenses, not the GPL.
+Microsoft libraries in release packages (`bin\dlss`, `bin\fsr`, `bin\D3D12`) and `bin\SDL3.dll`
+(SDL 3, zlib license) are under their own licenses, not the GPL.

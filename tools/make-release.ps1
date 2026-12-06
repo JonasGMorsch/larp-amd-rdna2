@@ -3,7 +3,7 @@
 #   tools\make-release.ps1 -Version v1.0.0 -Vendor <folder> [-Repo owner/name] [-SkipBuild]
 #
 # -Vendor is a folder with the files this repository does not hold (third-party, own licenses):
-#   dlss\  fsr\  D3D12\  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll
+#   dlss\  fsr\  D3D12\  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll  SDL3.dll
 # They are copied into Larp\bin\ as they are.
 #
 # Out: out\Larp\ and out\larp-rdna2-<Version>.zip with its .sha256. Nothing of the game, no
@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$vendorItems = 'dlss', 'fsr', 'D3D12', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+$vendorItems = 'dlss', 'fsr', 'D3D12', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'SDL3.dll'
 foreach ($item in $vendorItems) {
     if (-not (Test-Path (Join-Path $Vendor $item))) { throw "vendor folder lacks $item ($Vendor)" }
 }
