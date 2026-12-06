@@ -42,6 +42,17 @@ $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+# FSR 4 Lite (ReVictory-RDNA3#95, 5faa6fa): a FidelityFX build of your own in a `fidelityfx` folder
+# (in the game's folder or beside bin\) with amd_fidelityfx_loader_dx12.dll in it is used in place of
+# bin\fsr. Copy bin\fsr there and replace amd_fidelityfx_upscaler_dx12.dll with the build's; delete the
+# folder to go back. Nothing third-party is shipped for it.
+foreach ($own in (Join-Path $gameDir 'fidelityfx'), (Join-Path $here 'fidelityfx')) {
+    if (Test-Path (Join-Path $own 'amd_fidelityfx_loader_dx12.dll')) {
+        $env:LARP_FSR_PATH = $own
+        Write-Host "FSR: own FidelityFX build from $own"
+        break
+    }
+}
 $env:LARP_FSR_VERSION = '4'
 $env:LARP_FSR_AUTO_EXPOSURE = '0'
 # Optional: uncomment if FSR 4 shadows look too dark/washed with AUTO_EXPOSURE=0:
@@ -59,6 +70,20 @@ $env:LARP_KEEP_USED_MAX = '4096'
 $env:LARP_DSTORAGE_STAGING_MB = '64'
 # Pooled host copies on AMD; slabs shrink to 16 MiB on 8 GB cards:
 $env:LARP_COPY_SLAB = '1'
+# Measured slower on an RX 6650 XT at our fixed save point (06/12), so kept off here:
+# #1001 wave-uniform scalar loads (23.2 vs 28.3 fps), #905 descriptor sweep (~3.5 fps),
+# #1143 FTZ/DAZ (~2.6 fps; it targets audio crackle in long sessions).
+$env:LARP_UNIFORM_LOADS = '0'
+$env:LARP_KEPT_SWEEP = '0'
+$env:LARP_DENORMALS = 'keep'
+# Memory & audio stability (#468 orphaned numbered copies, 69d088d APU working-set lock):
+$env:LARP_MEMORY_ORPHANS = '1'
+$env:LARP_AUDIO_LOCK = '1'
+# Opt-in, not on by default: skip host lists with nothing for the card (ReVictory-RDNA3#95; our
+# must_run fix), and read-only root CBVs/SRVs static while set (OceanDrive 4a03cec; every pipeline
+# compiles again the first time, not tested in game yet):
+# $env:LARP_SKIP_EMPTY_LISTS = '1'
+# $env:LARP_STATIC_ROOT_DATA = '1'
 # Optional: uncomment to fall back to the 1M view heap or log VRAM allocations:
 # $env:LARP_VIEW_HEAP = '1m'
 # $env:LARP_MEM_LOG = '1'

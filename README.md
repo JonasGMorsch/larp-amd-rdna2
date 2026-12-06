@@ -40,6 +40,15 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 - **8 GB VRAM texture-pool spare cap** — caps empty texture-pool spare blocks to 1 under target and
   0 over target on ≤ 8 GB cards so PR `#595` and PR `#1017`'s five size-segregated pools do not pin
   excess free heap VRAM.
+- **Empty host-list skip made safe (`LARP_SKIP_EMPTY_LISTS`)** — the skip from ReVictory-RDNA3#95
+  also dropped lists the layer itself records into (present copy, overlay, BLAS/TLAS builds,
+  depth twins, sharpening): black screen while loading and `0x887A0005` on world entry. Those
+  lists are now marked `must_run`; the skip is opt-in (`LARP_SKIP_EMPTY_LISTS=1`).
+- **RDNA 2 defaults for three upstream ports** — `#1001` uniform loads, `#905` descriptor sweep and
+  `#1143` FTZ/DAZ are opt-in here (measured slower on an RX 6650 XT at a fixed save point); the
+  `#905` sweep never nulls a slot to a view of another type.
+- **`LARP_STATIC_ROOT_DATA=1` (opt-in, not tested in game)** — port of SpaYco/OceanDrive `4a03cec`
+  limited to root CBV/SRV descriptors; off by default because it changes every root signature.
 
 ### Ported from open pull requests and other forks
 | Source | Author | What |
@@ -89,6 +98,44 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 | [gamingwithhomie/larp#1017](https://github.com/gamingwithhomie/larp/pull/1017) | Doffi4 | Adaptive 8 GB D3D12MA 5-pool sizing (`LARP_TEX_BLOCK_MB`), alias residency HIGH, `LARP_MEM_LOG` |
 | [gamingwithhomie/larp#1025](https://github.com/gamingwithhomie/larp/pull/1025) | SteamEngineAmur | Eliminate `O(|H|×|F|)` `Held::retain` and hot-path `Vec`/`Arc` allocs in `finals` |
 | [gamingwithhomie/larp#1033](https://github.com/gamingwithhomie/larp/pull/1033) | owsware | Fix scalar `R32_UINT` UAV typing in `CS_ShadowTileClassify` |
+| [gamingwithhomie/larp#758](https://github.com/gamingwithhomie/larp/pull/758) | ExzoTikStyle | Native DXIL `Ubfe`/`Ibfe`, integer min/max/med3, u24 mask |
+| [gamingwithhomie/larp#782](https://github.com/gamingwithhomie/larp/pull/782) | ExzoTikStyle | DXIL LICM, redundant barrier elimination, handle hoisting |
+| [gamingwithhomie/larp#772](https://github.com/gamingwithhomie/larp/pull/772) | Bud-Open | Fewer redundant Wave32 barriers and LDS syncs |
+| [gamingwithhomie/larp#773](https://github.com/gamingwithhomie/larp/pull/773) | Bud-Open | Wave32 mesh `LocalSize=32` folding (`LARP_MESH_LS32`), mesh `v_mbcnt(-1)` fold |
+| [gamingwithhomie/larp#1278](https://github.com/gamingwithhomie/larp/pull/1278) | Bud-Open | Hoist invariant 3×4 transform loads out of the RT `TRIANGLES` loop |
+| [gamingwithhomie/larp#1065](https://github.com/gamingwithhomie/larp/pull/1065), [#1066](https://github.com/gamingwithhomie/larp/pull/1066) | biega-dev | Root constant updates limited to the changed words; no overlap sort for ordered disjoint copies |
+| [gamingwithhomie/larp#1161](https://github.com/gamingwithhomie/larp/pull/1161), [#1169](https://github.com/gamingwithhomie/larp/pull/1169), [#1188](https://github.com/gamingwithhomie/larp/pull/1188) | Logan1h | Earlier copy fence signal, thread-local table layouts, cached stencil-twin footprints |
+| [gamingwithhomie/larp#911](https://github.com/gamingwithhomie/larp/pull/911), [#778](https://github.com/gamingwithhomie/larp/pull/778), [#809](https://github.com/gamingwithhomie/larp/pull/809), [#1096](https://github.com/gamingwithhomie/larp/pull/1096), [#1127](https://github.com/gamingwithhomie/larp/pull/1127), [#1183](https://github.com/gamingwithhomie/larp/pull/1183) | vanya890 | Pipeline subobject fixes, loader instruction-cache flushes, DRED on non-submit failures, borrowed release ranges, compact byte-slot indices, mip borrow while detiling, APU heap range check, fault scratch reuse, HUD settings localization, performance preset (`cacf428`) |
+| [gamingwithhomie/larp#939](https://github.com/gamingwithhomie/larp/pull/939) | morphberry | Rebuild a placed view's slot at the title's create |
+| [gamingwithhomie/larp#905](https://github.com/gamingwithhomie/larp/pull/905) | Lakanya | Unpin stale kept VRAM slots (opt-in here, `LARP_KEPT_SWEEP=1`) |
+| [gamingwithhomie/larp#1143](https://github.com/gamingwithhomie/larp/pull/1143) | LionelDerBoven | Audio FTZ/DAZ (opt-in here) and XMA without heap traffic |
+| [gamingwithhomie/larp#1001](https://github.com/gamingwithhomie/larp/pull/1001) | ambrosia-works | Wave-uniform scalar loads in compute programs (opt-in here, `LARP_UNIFORM_LOADS=1`) |
+| [gamingwithhomie/larp#1419](https://github.com/gamingwithhomie/larp/pull/1419) | weidana678-star | Descriptor reader spins longer (32 → 2048) before sleeping |
+| [gamingwithhomie/larp#1396](https://github.com/gamingwithhomie/larp/pull/1396) | xstraok | Fewer instructions around raw and constant loads |
+| [gamingwithhomie/larp#1347](https://github.com/gamingwithhomie/larp/pull/1347) (`9680c0b`, `214411c`) | Kal0s-design | A descriptor joined after a per-lane skip is made wave-uniform, only in groups of one console wave (deadlock fix) |
+| gamingwithhomie/larp `amd-test` (`1a4d2dc`, [#1042](https://github.com/gamingwithhomie/larp/pull/1042)) | Arno500 | RT shadow rays trace a light record's slot only when it shows a structure (RDNA 2 world-entry crash) |
+| gamingwithhomie/larp `amd-test` (`f8141d2`) | Logan | `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` on translated RayQuery |
+| gamingwithhomie/larp `amd-test` (`a27760f`, `7fa542a`, [#1039](https://github.com/gamingwithhomie/larp/pull/1039)) | gamingwithhomie, Bios2000 | `LARP_NO_LIVE_QUADS`, on by default on AMD under Windows |
+| gamingwithhomie/larp `amd-test` (`470523c`) | gamingwithhomie | Driver compiler guard scoped to `amdxc64.dll`, crash strikes in `warm-bad.txt`, bounded worker replacements, F10 120/240 fps cap |
+| gamingwithhomie/larp `v1.2.0` ([#1092](https://github.com/gamingwithhomie/larp/pull/1092), [#1140](https://github.com/gamingwithhomie/larp/pull/1140): `5ed69ae`, `17f7c2f`, `5da0942`, `2c7209f`) | SteamEngineAmur | Faster shader translation, same output |
+| gamingwithhomie/larp `main` (`0a931de`, `9370d0d`) | SteamEngineAmur | Lock-free `RangeSet` for heap queries |
+| gamingwithhomie/larp `main` (`b274006`, `655fba0`, `b76c36c`, `fbd0f96`) | ZerefDragnee1l | Series S 1080p swap chain under a 4K UI, sub-4K Series X shorthands, game TAA bypass under an external upscaler, mode 7 fallback |
+| gamingwithhomie/larp `main` (`890da1d`, `515b52a`, `79b21d9`) | Logan | Borderless fixes (DSC monitors, −1px scope, taskbar cover) |
+| gamingwithhomie/larp `main` (`a3e5531`) | unluckiestly | `draw::Built` pool reuse, trailing placed-descriptor zeroing |
+| gamingwithhomie/larp `main` (`69d088d`) | ABDULKADİR ATEŞ | APU heap kept in the working set (`LARP_AUDIO_LOCK`) |
+| gamingwithhomie/larp `main` | gamingwithhomie | Kept mip cap (`LARP_KEPT_MIPS_MB`), memory line and `LARP_MEMORY_ORPHANS` (#468), staged view reaper, pipeline cache folder (#512), DualSense trigger release (#875), 250 ms pipeline wait log, direct mouse camera |
+| gamingwithhomie/larp `main` | mikakod | Cap ownerless placed views (`LARP_OWNERLESS_VIEWS`) |
+| gamingwithhomie/larp `main` | Kal0s-design, Sanjeev Kumar | Null view kinds (raw/float) and tests; `zip-logs` and `settings.ini` encoding fixes |
+| gamingwithhomie/larp `main` | smacket-dev | Shadow window checks, typed views on the fed heap's grid |
+| gamingwithhomie/larp `main` | az1111mb | Bounded descriptor reader spinning |
+| gamingwithhomie/larp `main` | Reece | Each buffer object sent up once per submission |
+| gamingwithhomie/larp `main` | nathan | AVX2 `changed_runs` diffing |
+| [VGLALALA/ReVictory-RDNA3#95](https://github.com/VGLALALA/ReVictory-RDNA3/pull/95) | VGLALALA | Empty host-list skip (opt-in here), FSR 4 Lite via a `fidelityfx` folder |
+| [VGLALALA/ReVictory-RDNA3#78](https://github.com/VGLALALA/ReVictory-RDNA3/pull/78) | ending3729 | Wave32 `cndmask` console lane |
+| [lobomfz/VIctory-xmem#683](https://github.com/lobomfz/VIctory-xmem/pull/683) | erkexzcx | Lanes outside EXEC follow a scalar compare (boat rectangles) |
+| [lobomfz/VIctory-xmem#680](https://github.com/lobomfz/VIctory-xmem/pull/680) | chefulano | Inspect/override native RAGE 9 graphics settings (`LARP_RAGE_SETTINGS`) |
+| [SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive) (`4a03cec`, `88b17e0`) | SpaYco | Static root CBV/SRV data (opt-in here); no build path in the binary |
+| [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) 4.5.1 (`a3c5441`) | larp-amd | Card-backed windows not let go after 2 s (RX 6800 XT fault, larp-amd#236) |
 | [lobomfz/VIctory-xmem#661](https://github.com/lobomfz/VIctory-xmem/pull/661) | tevanc14 | Shared XMA2 scale factor tables |
 | [iceboerg00/larp-amd#18](https://github.com/iceboerg00/larp-amd/pull/18) | 9070XT-enjoyer | FidelityFX swap chain pacing (`LARP_FSR_PROXY`) |
 | [iceboerg00/larp-amd#61](https://github.com/iceboerg00/larp-amd/pull/61) | hsiebsudbdu | Unify pixel-shader discard exits |
@@ -101,6 +148,12 @@ The commit that brought each change in names the pull request it came from. Upst
 is kept in the git history.
 
 ### Measured on the RX 6650 XT (Series S, 1080p FSR Quality + FG 2×)
+- **1.3 (same code as the build played locally):** fixed save point, standing still, 120 s window
+  30 s after entering the world: **30.8 fps** average (32.5 ms median frame, 99th percentile
+  35.9 ms, ~5.0k draws). The build before the `#1347` deadlock fix measured 28.6 fps / 39.3 ms at
+  ~5.7k draws; one run each, so treat the difference as unconfirmed. Coming from 1.2, the first
+  start compiles nearly every pipeline again (about 20 minutes here with an empty driver cache).
+  `LARP_RT=off` now has `1a4d2dc` (an RDNA 2 world-entry crash fix) but is still not tested here.
 - **1.2 (all changes together, `LARP_HEAP_MB=32`, `LARP_TEX_BLOCK_MB=16`, `LARP_KEEP_USED_MAX=4096`):**
   `29.2–31.1 fps` (`32.1–34.2 ms`) at ~7.5k draws, `28.0 fps` (`35.7 ms`) at ~9.8k draws (+1.6 to
   +2.3 fps base over 1.1 in the same scenes); longest frame `39.7–43.0 ms`; free heap space dropped
