@@ -178,20 +178,30 @@ fn look() -> (Option<Figures>, u64) {
 }
 
 /// Empty heaps each of the streamed textures' pools keeps while the use is
-/// at or under the target: 64 of them, 4 GiB of a pool.
+/// at or under the target on cards with > 8 GiB budget: 64 of them.
 pub(crate) const SPARES_ROOM: usize = 64;
-/// The same while the use is over the target, or the system reports no
-/// figures.
+/// The same while the use is over the target (or the system reports no
+/// figures) on cards with > 8 GiB budget.
 pub(crate) const SPARES_TIGHT: usize = 2;
+/// On <= 8 GiB budget cards with 5 size-segregated texture pools (#1017),
+/// keep at most 1 empty heap per pool under target and 0 once over target so
+/// free blocks return to the driver immediately instead of pinning hundreds
+/// of MB while VRAM is full.
+pub(crate) const SPARES_SMALL_ROOM: usize = 1;
+pub(crate) const SPARES_SMALL_TIGHT: usize = 0;
 
 /// How many empty heaps each of the streamed textures' pools keeps, by the
-/// card's memory: [`SPARES_ROOM`] with the use at or under the target (the
-/// kept heaps are in the use, so they go as soon as it passes), else
-/// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
-/// `keep_spares`), the one place the layer reads the use against the
-/// target once a frame.
+/// card's memory: [`SPARES_ROOM`] (or [`SPARES_SMALL_ROOM`] on `<= 8 GiB`)
+/// with the use at or under the target, else [`SPARES_TIGHT`] (or
+/// [`SPARES_SMALL_TIGHT`] on `<= 8 GiB`). Said to the allocator at each look
+/// (`crate::texheap` `keep_spares`), the one place the layer reads the use
+/// against the target once a frame.
 pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    const SMALL_CARD: u64 = 8 << 30;
     match figures {
+        Some(f) if f.budget <= SMALL_CARD => {
+            if f.used <= f.target() { SPARES_SMALL_ROOM } else { SPARES_SMALL_TIGHT }
+        }
         Some(f) if f.used <= f.target() => SPARES_ROOM,
         _ => SPARES_TIGHT,
     }
@@ -389,7 +399,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+    use super::{Figures, SPARES_ROOM, SPARES_SMALL_ROOM, SPARES_SMALL_TIGHT, SPARES_TIGHT, spare_blocks};
 
     const GB: u64 = 1 << 30;
 
@@ -432,7 +442,10 @@ mod tests {
     fn a_small_card_follows_its_own_target() {
         let f = figures(4 * GB, 3 * GB);
         assert!(3 * GB < f.unwrap().target());
-        assert_eq!(spare_blocks(f), SPARES_ROOM);
-        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
+        assert_eq!(spare_blocks(f), SPARES_SMALL_ROOM);
+        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_SMALL_TIGHT);
+        let f8 = figures(8 * GB, 6 * GB);
+        assert_eq!(spare_blocks(f8), SPARES_SMALL_ROOM);
+        assert_eq!(spare_blocks(figures(8 * GB, f8.unwrap().target() + 1)), SPARES_SMALL_TIGHT);
     }
 }
