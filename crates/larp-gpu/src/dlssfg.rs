@@ -1121,7 +1121,8 @@ impl Presenting {
             crate::reflex::set_fg_frame_type(shown != Shown::Kept);
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let (sync_interval, pflags) = crate::host::present_sync();
+        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, pflags) });
         PRESENTED.fetch_add(1, Relaxed);
     }
 

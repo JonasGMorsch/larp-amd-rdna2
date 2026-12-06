@@ -2625,7 +2625,7 @@ pub fn rage9_detail(blake3_hex: &str, base: usize) {
         let t = s.trim();
         t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off")
     };
-    let mut apply = |rva: usize, what: &str, value: &str, expected: &[u8], code: &[u8]| {
+    let apply = |rva: usize, what: &str, value: &str, expected: &[u8], code: &[u8]| {
         debug_assert_eq!(expected.len(), code.len());
         // SAFETY: exact build hash verified above, mapped at `base`, no title
         // threads running yet, and `larp_loader::patch` byte-checks `expected`.
@@ -2783,6 +2783,63 @@ pub fn rage9_detail(blake3_hex: &str, base: usize) {
                 apply(RVA, "world LOD distance scale", &format!("{scale:.2}"), &ORIG, &code);
             }
             None => tracing::warn!(value = %spec, "rage9: LARP_WORLD_DIST_SCALE expects 0.05 to 1.0 (or 0/off)"),
+        }
+    }
+
+    // 6. LARP_VIGNETTE=0|off: disables PostFX & UI/overlay vignette cleanly
+    // (port of ReVIctory `postfx.rs`: `+0x67e110` Vignette::UploadCbv and
+    // `+0x67e270` Vignette::PackParams -> `+0x67e3d0` clean OFF initializer).
+    if let Ok(spec) = std::env::var("LARP_VIGNETTE")
+        && is_off(&spec)
+    {
+        static ORIG_VIGNETTE_CBV: AtomicUsize = AtomicUsize::new(0);
+        static ORIG_VIGNETTE_PACK: AtomicUsize = AtomicUsize::new(0);
+        static VIGNETTE_OFF_INIT: AtomicUsize = AtomicUsize::new(0);
+
+        #[repr(C, align(16))]
+        struct OffVignetteCbv([u32; 16]);
+        static OFF_VIGNETTE_CBV: OffVignetteCbv = OffVignetteCbv([
+            // +0x00: center.xy = (0.5, 0.5), scale.xy = (2.0, 2.0)
+            0x3f00_0000, 0x3f00_0000, 0x4000_0000, 0x4000_0000,
+            // +0x10: color.rgb = (0, 0, 0), intensity = 0.0
+            0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+            // +0x20: 2x2 rotation = identity (1, 0, 0, 1)
+            0x3f80_0000, 0x0000_0000, 0x0000_0000, 0x3f80_0000,
+            // +0x30: r_in^2 = 1e-10, r_out^2-r_in^2 = 1.0, extra = 0.0, inv_span = 1.0
+            0x2edb_e6ff, 0x3f80_0000, 0x0000_0000, 0x3f80_0000,
+        ]);
+
+        extern "system" fn vignette_upload_cbv_off(_slot_info: usize, out_cbv: *mut [u32; 16], _in_params: usize) {
+            if !out_cbv.is_null() {
+                // SAFETY: caller passes a valid 64-byte CBV output buffer.
+                unsafe { std::ptr::write_unaligned(out_cbv, OFF_VIGNETTE_CBV.0) };
+            }
+        }
+
+        extern "system" fn vignette_pack_params_off(out: usize, _in_params: usize) -> usize {
+            let off_init = VIGNETTE_OFF_INIT.load(Ordering::Acquire);
+            // SAFETY: `off_init` is `base + 0x67e3d0` (`FUN_14067e3d0(out)`).
+            let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(off_init) };
+            f(out)
+        }
+
+        const CBV_RVA: usize = 0x67_e110;
+        const CBV_ORIG: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00];
+        const PACK_RVA: usize = 0x67_e270;
+        const PACK_ORIG: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60];
+        const OFF_INIT_RVA: usize = 0x67_e3d0;
+
+        VIGNETTE_OFF_INIT.store(base + OFF_INIT_RVA, Ordering::Release);
+        // SAFETY: build 1.0.2.1 verified above, mapped at `base`, no title threads running yet.
+        let r1 = unsafe {
+            larp_loader::detour(base + CBV_RVA, &CBV_ORIG, &[], vignette_upload_cbv_off as *const () as usize, &ORIG_VIGNETTE_CBV)
+        };
+        let r2 = unsafe {
+            larp_loader::detour(base + PACK_RVA, &PACK_ORIG, &[], vignette_pack_params_off as *const () as usize, &ORIG_VIGNETTE_PACK)
+        };
+        match (r1, r2) {
+            (Ok(()), Ok(())) => tracing::info!("rage9: vignette disabled (LARP_VIGNETTE=0)"),
+            (a, b) => tracing::warn!(cbv = ?a, pack = ?b, "rage9: vignette hook failed"),
         }
     }
 }

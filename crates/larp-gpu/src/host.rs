@@ -12544,6 +12544,28 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+/// `LARP_VSYNC=1`: present with sync interval 1 and no `ALLOW_TEARING`
+/// (eliminates tearing on fixed-refresh monitors or above FreeSync ceiling).
+fn vsync_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_VSYNC").as_deref() == Some(std::ffi::OsStr::new("1"));
+        if on {
+            tracing::info!("swap chain: VSync enabled (LARP_VSYNC=1)");
+        }
+        on
+    })
+}
+
+/// The `(sync_interval, flags)` pair for `IDXGISwapChain::Present`.
+pub(crate) fn present_sync() -> (u32, DXGI_PRESENT) {
+    if vsync_enabled() {
+        (1, DXGI_PRESENT(0))
+    } else {
+        (0, present_flags())
+    }
+}
+
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
@@ -13323,7 +13345,8 @@ impl Host {
                 } else {
                     crate::reflex::sync_fsr_swap_chain(&p.swap_chain);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (sync_interval, pflags) = present_sync();
+                presented(p.swap_chain.Present(sync_interval, pflags));
                 if streamline {
                     crate::slfg::after_present();
                 }
