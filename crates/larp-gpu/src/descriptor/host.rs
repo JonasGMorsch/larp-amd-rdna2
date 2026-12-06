@@ -567,9 +567,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            view_null_kind: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
-                .collect(),
+            view_null_kind: (0..count as usize).map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER)).collect(),
             kept: if sampler {
                 Box::new([])
             } else {
@@ -1596,6 +1594,15 @@ impl HostHeap {
                 continue;
             }
             let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            // Only slots whose null is exactly the view's type (CBV, buffer
+            // SRV, buffer UAV) are swept. A texture SRV of another dimension,
+            // a texture UAV or a ray-tracing structure read through a null 2D
+            // SRV is a descriptor-type mismatch that hangs AMD GPUs (device
+            // removed ~3 s into the world on the RX 6650 XT, 6527eb9); those
+            // stay pinned as before #905.
+            if !sweepable_null_kind(kind) {
+                continue;
+            }
             let written_kind = write_null_kind(kind, self.cpu(index));
             self.set_shift(index, 0);
             #[cfg(feature = "diagnostics")]
@@ -2116,10 +2123,13 @@ impl HostHeap {
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
-                self.view_null_kind[index as usize].store(
-                    normalized_null_kind(null_kind_for(&view)),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            }
+            // The sweep's null for this slot: the view's own exact kind while
+            // it pins a resource, else none (a slot never inherits the kind
+            // of a view written there before).
+            if !self.sampler {
+                let sweep_kind = if kept.is_some() { null_kind_for(&view) } else { NULL_KIND_OTHER };
+                self.view_null_kind[index as usize].store(sweep_kind, std::sync::atomic::Ordering::Relaxed);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -3888,6 +3898,17 @@ fn normalized_null_kind(kind: u8) -> u8 {
     }
 }
 
+/// Whether the sweep may replace a slot of this kind with its null: only the
+/// kinds whose null descriptor is exactly the view's type (constant, buffer
+/// shader view, unordered buffer view of each kind). Texture views of any
+/// dimension, texture unordered views and ray-tracing structures are not.
+fn sweepable_null_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        NULL_KIND_CBV | NULL_KIND_BUF_SRV | NULL_KIND_BUF_UAV | NULL_KIND_BUF_UAV_RAW | NULL_KIND_BUF_UAV_FLOAT
+    )
+}
+
 /// The null unordered buffer view of `kind`, as [`null_uav_buffer_desc`]
 /// makes it for a view of that kind: typed of unsigned channels, typed of
 /// float channels, or raw. `None` for the other kinds.
@@ -4272,6 +4293,18 @@ mod tests {
         assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
         let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
         assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
+
+    /// Texture views and anything not known to be a buffer or constant view
+    /// are never swept to a null 2D shader view (AMD hangs on the mismatch).
+    #[test]
+    fn only_buffer_and_constant_kinds_are_swept() {
+        for kind in [NULL_KIND_CBV, NULL_KIND_BUF_SRV, NULL_KIND_BUF_UAV, NULL_KIND_BUF_UAV_RAW, NULL_KIND_BUF_UAV_FLOAT] {
+            assert!(sweepable_null_kind(kind), "kind {kind}");
+        }
+        for kind in [NULL_KIND_OTHER, NULL_KIND_DEFAULT_SRV] {
+            assert!(!sweepable_null_kind(kind), "kind {kind}");
+        }
     }
 
     #[test]
