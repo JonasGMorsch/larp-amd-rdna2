@@ -10872,6 +10872,7 @@ impl HostList {
             return valid;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.must_run();
         let target_state = if colour { COPY_DEST } else { COPY_SOURCE };
         let before: Vec<_> = valid
             .iter()
@@ -11188,12 +11189,15 @@ impl HostList {
     /// card runs the same work without the list's start and end, about
     /// 6 µs each on an RX 7900 XTX (`LARP_CARD_TIMES`: 1.6 ms a frame
     /// between lists of one submission, most after lists with no draw or
-    /// dispatch; 290 such lists a frame in a diagnostics run). Off with
-    /// `LARP_SKIP_EMPTY_LISTS=0`, and while the card's time is measured
+    /// dispatch; 290 such lists a frame in a diagnostics run). RDNA 2
+    /// hybrid: opt-in with `LARP_SKIP_EMPTY_LISTS=1` (on by default the
+    /// world entry removed the device on an RX 6650 XT, before the layer's
+    /// ray-tracing records marked their lists `must_run`); never while
+    /// the card's time is measured
     /// (its lists' timestamps are read when they land).
     pub(crate) fn skippable(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("LARP_SKIP_EMPTY_LISTS").map_or(true, |v| v.trim() != "0"))
+        *ON.get_or_init(|| std::env::var("LARP_SKIP_EMPTY_LISTS").is_ok_and(|v| v.trim() == "1"))
             && !crate::cardzones::on()
             && !self.must_run.load(Ordering::Relaxed)
             && self.untouched()

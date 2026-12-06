@@ -251,6 +251,8 @@ fn answer_off(list: usize, count: u32, descs: *const u8) {
         return;
     }
     let done = crate::list::with_recording(list as crate::object::This, |l, _| {
+        // Recorded straight into the title's list: it runs (`HostList::skippable`).
+        l.must_run();
         for &dest in &asks {
             if crate::pieces::holds(dest, 8) {
                 crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
@@ -2817,6 +2819,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        // Recorded straight into the title's list: it runs (`HostList::skippable`).
+        l.must_run();
         let mut guard = map();
         let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
@@ -3604,6 +3608,8 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     let Some(ready) = made() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        // Recorded straight into the title's list: it runs (`HostList::skippable`).
+        l.must_run();
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
