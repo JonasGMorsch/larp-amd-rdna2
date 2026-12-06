@@ -84,6 +84,11 @@ fn entries() -> Option<PathBuf> {
     )
 }
 
+/// The folder of this device's blobs, once it is known (`super::used`).
+pub(crate) fn scoped() -> Option<PathBuf> {
+    entries()
+}
+
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
