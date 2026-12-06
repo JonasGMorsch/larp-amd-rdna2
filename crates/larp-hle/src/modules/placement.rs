@@ -318,16 +318,19 @@ pub fn title_thread() {
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
-/// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
+/// Whether title threads get [`FTZ_DAZ`]: only with `LARP_DENORMALS=flush`.
+/// Off by default on this RDNA 2 branch: on an RX 6650 XT it cost ~2.6 fps
+/// at a fixed save point (25.7 against 28.3 without it), for a reason not
+/// yet known. Without it, long sessions may get the audio crackle it fixes.
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        let flush = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("flush"));
         tracing::info!(
-            flush = !keep,
-            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
+            flush,
+            "title threads: denormal floats flushed to zero as on the console only with LARP_DENORMALS=flush"
         );
-        !keep
+        flush
     })
 }
 
@@ -651,10 +654,12 @@ mod tests {
         7
     }
 
-    /// A title thread starts with denormals flushed, and its own routine
-    /// gets its parameter and gives its exit code.
+    /// A title thread starts with denormals flushed only when
+    /// `LARP_DENORMALS=flush` asks for it (off by default on this branch),
+    /// and its own routine gets its parameter and gives its exit code.
     #[test]
-    fn title_threads_flush_denormals() {
+    fn title_threads_flush_denormals_as_configured() {
+        let flush = flush_denormals();
         let mut seen = [0u32; 2];
         let thread = CreateThread(
             std::ptr::null(),
@@ -671,8 +676,12 @@ mod tests {
         let mut exit = 0;
         assert!(code(thread, &mut exit) != 0);
         assert_eq!(exit, 7);
-        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
-        assert_eq!(seen[1], 0, "the denormal was kept");
+        if flush {
+            assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+            assert_eq!(seen[1], 0, "the denormal was kept");
+        } else {
+            assert_eq!(seen[0] & FTZ_DAZ, 0, "mxcsr {:#x}", seen[0]);
+        }
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
     }
 }

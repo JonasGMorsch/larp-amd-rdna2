@@ -1387,6 +1387,17 @@ pub(crate) fn sweep_stale_kept() -> usize {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
     static PENDING: Mutex<Option<(u64, Vec<u32>)>> = Mutex::new(None);
+    // Off unless `LARP_KEPT_SWEEP=1`: slots keep their resources pinned as
+    // before #905. On an RX 6650 XT the sweep cost ~3.5 fps (22.2 against
+    // 25.7 at a fixed save point), so this RDNA 2 branch leaves it opt-in.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_KEPT_SWEEP").is_some_and(|v| v == "1");
+        tracing::info!(on, "descriptor sweep: stale kept buffer slots unpinned (LARP_KEPT_SWEEP)");
+        on
+    }) {
+        return 0;
+    }
 
     let ready_generations = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());

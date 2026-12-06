@@ -76,8 +76,8 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), whether AMD BVH atomic fences are active, Wave32 barrier
         // optimization, mesh LocalSize=32 folding mode, and the switches whose
-        // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`,
-        // `LARP_UNIFORM_LOADS`): their names in `SWITCHES` below see only what
+        // default is not plain on/off (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES` by
+        // Wine, `LARP_UNIFORM_LOADS` off unless `1`): their names in `SWITCHES` below see only what
         // the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
