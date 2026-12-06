@@ -2872,6 +2872,14 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
+            let untracked_cndmask = |i: &Inst| {
+                i.name() == "v_cndmask_b32"
+                    && matches!(&i.fields, Fields::Valu(v) if matches!(
+                        v.src.get(2),
+                        Some(&Operand::Scalar { code, .. })
+                            if i.read(Reg::S(code)).is_some_and(|m| !x.st.masks.contains_key(&m))
+                    ))
+            };
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 implicit_derivatives(n)
@@ -2881,6 +2889,7 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
+                    || untracked_cndmask(i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
@@ -5646,9 +5655,9 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes. Without `exchange` or `halves`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {

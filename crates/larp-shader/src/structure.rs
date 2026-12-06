@@ -430,6 +430,32 @@ impl Bools {
         r
     }
 
+    /// `b` with the variables `gone` taken either way: what it says of the
+    /// others alone (`VIctory-xmem#683`).
+    fn exists(&mut self, b: Bool, gone: &Set<u32>, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let lo = self.exists(lo, gone, memo);
+        let hi = self.exists(hi, gone, memo);
+        let r = if gone.contains(&v) {
+            self.or(lo, hi)
+        } else {
+            self.mk(v, lo, hi)
+        };
+        if !self.overflow {
+            memo.insert(b, r);
+        }
+        r
+    }
+
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
@@ -982,10 +1008,15 @@ impl<'a> Lanes<'a> {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
             }
-            if let Exit::Branch { .. } = p.blocks[b].exit
+            if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                let own = self.branch(last);
+                let ahead = self.index[taken] > self.index[b] && self.index[not_taken] > self.index[b];
+                let wave = now
+                    .filter(|_| ahead)
+                    .and_then(|e| self.alike_branch(last, e));
+                self.when[b] = Some(wave.unwrap_or(own));
                 self.wave_any[b] = self.wave_kind(last);
             }
             // A branch a stripped form left out: the block only goes on, and the lane's
@@ -1793,6 +1824,59 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// The branch closing a block on a lane mask that is EXEC (`exec`, where the branch
+    /// stands) under one condition every lane holds alike: a compare of scalars, SCC
+    /// (the compiler's form of a test on wave-uniform data in VALU). Ported from
+    /// `lobomfz/VIctory-xmem#683` (fixes boat rectangles / infinite loop for lanes outside EXEC).
+    fn alike_branch(&mut self, inst: &Inst, exec: Bool) -> Option<Bool> {
+        let (m, set) = match inst.name() {
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let k = self.key(|r| inst.read(r), VCC)?;
+                (self.mask(k).0, n.ends_with("nz"))
+            }
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                let scc = inst.read(Reg::Scc)?;
+                if self.scc_every.contains(&scc) {
+                    return None;
+                }
+                (*self.scc_lane.get(&scc)?, n == "s_cbranch_scc1")
+            }
+            _ => return None,
+        };
+        let gone: Set<u32> = self
+            .b
+            .vars(m)
+            .into_iter()
+            .filter(|&v| !self.alike(self.b.atoms[v as usize]))
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        let alike = self.b.exists(m, &gone, &mut Map::default());
+        if self.b.overflow
+            || alike == Bool::TRUE
+            || alike == Bool::FALSE
+            || self.b.and(exec, alike) != m
+        {
+            return None;
+        }
+        Some(if set { alike } else { self.b.not(alike) })
+    }
+
+    /// Whether every lane holds `a` alike, running or not: SCC, or the result of a
+    /// compare of scalars and constants.
+    fn alike(&self, a: Atom) -> bool {
+        match a {
+            Atom::Uniform(_) => true,
+            Atom::Lane(v) => self
+                .defs
+                .get(&v)
+                .copied()
+                .is_some_and(|(b, i)| scalar_compare(&self.p.blocks[b].insts[i])),
+            _ => false,
+        }
+    }
+
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
@@ -1837,6 +1921,25 @@ const TOO_LARGE: ShaderError = ShaderError::Isa {
     offset: 0,
     reason: "lane conditions too large",
 };
+
+/// A compare of scalars and constants: every lane compares the same values. Not of a
+/// lane mask read as a number (EXEC, VCC), nor of what a lane reads by its own place
+/// (VGPRs, `lds_direct`, attributes).
+fn scalar_compare(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let mask = |c: u8| matches!(c, VCC | EXEC) || c == VCC + 1 || c == EXEC + 1;
+    inst.name().starts_with("v_cmp_")
+        && v.dpp.is_none()
+        && v.sdwa.is_none()
+        && v.src.iter().all(|op| match *op {
+            Operand::Scalar { code, dwords } => (0..dwords).all(|i| !mask(code.wrapping_add(i))),
+            Operand::Const(c) => !(251..=254).contains(&c),
+            Operand::Literal(_) => true,
+            Operand::Vector { .. } | Operand::Attr { .. } => false,
+        })
+}
 
 /// `ir::build` splits irreducible loops; checked again because everything
 /// here assumes a reducible graph.

@@ -2211,6 +2211,8 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    // Opt-in native RAGE 9 settings block dump/override (`LARP_RAGE_SETTINGS`; VIctory-xmem#680).
+    unsafe { larp_loader::rage_settings::apply_asked_block(settings as *mut u8, flag) };
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };

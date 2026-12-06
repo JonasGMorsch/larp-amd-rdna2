@@ -26,6 +26,7 @@ mod crash;
 mod detour;
 mod hooks;
 pub mod prepare;
+pub mod rage_settings;
 mod after;
 pub mod callhook;
 mod relocate;
