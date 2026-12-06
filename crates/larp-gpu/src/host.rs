@@ -1912,8 +1912,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
-                heap_first_lane = larp_shader::emit::heap_first_lane(),
-                compute_nonuniform_heap = larp_shader::emit::compute_nonuniform_heap(),
+                defer_discards = larp_shader::emit::defer_pixel_discards(),
+                heap_first_lane = larp_shader::emit::heap_first_lane().describe(),
+                heap_nonuniform = larp_shader::emit::heap_nonuniform().describe(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }

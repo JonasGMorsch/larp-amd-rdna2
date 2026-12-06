@@ -662,26 +662,33 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // RDNA 2 hybrid fix:
-        // - In compute shaders, dynamic heap indices use NonUniformResourceIndex=true (fixes
-        //   RX 6000 compute view-heap page faults like 3e28ebd6128bd351).
-        // - In graphics shaders (pixel/mesh/vertex), non-nonuniform dynamic indices use
-        //   WaveReadLaneFirst ahead of the heap clamp (iceboerg00/larp-amd f6954fc).
+        // RDNA 2 hybrid fix (`wizardslop e32cea6` / `larp-amd 5d7f95f`):
+        // - Known divergent compute programs (`RDNA2_NONUNIFORM`: 3e28ebd6128bd351,
+        //   3e7c51f5a390d0f0) mark dynamic heap handles `NonUniformResourceIndex=true`.
+        // - In pixel programs only (`HeapFirstLane::Pixel`, default on RX 6000),
+        //   remaining uniform dynamic indices read `WaveReadLaneFirst` ahead of
+        //   the heap clamp so compute/mesh lanes never receive another lane's slot.
         let is_compute = self.threads.is_some() && self.mesh.is_none();
-        let nonuniform = nonuniform
-            || (is_compute
-                && super::lower::compute_nonuniform_heap()
-                && !matches!(index, V::Const(_)));
-        let index = if super::lower::heap_first_lane()
-            && !nonuniform
-            && !matches!(index, V::Const(_))
-            && !super::lower::in_lane_pairs()
-        {
+        let first_lane = match super::lower::heap_first_lane() {
+            super::lower::HeapFirstLane::Off => false,
+            super::lower::HeapFirstLane::Pixel => self.pixel,
+            super::lower::HeapFirstLane::All => !super::lower::in_lane_pairs(),
+        };
+        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform)
+        } else if match super::lower::heap_nonuniform() {
+            super::lower::HeapNonuniform::Off => false,
+            super::lower::HeapNonuniform::Compute => is_compute,
+            super::lower::HeapNonuniform::All => true,
+            super::lower::HeapNonuniform::Programs(list) => list.contains(&super::by_hash::current_hash()),
+        } {
+            (index, true)
+        } else if first_lane {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+            (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)
         } else {
-            index
+            (index, false)
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
@@ -1112,6 +1119,9 @@ impl Shader {
         // to one join, as DXC writes them; before the latches are made one)
         if super::join_edges() {
             self.m.skip_empty_edges();
+        }
+        if kind == 0 && super::lower::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.

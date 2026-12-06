@@ -2006,30 +2006,119 @@ pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether non-nonuniform heap indices in graphics shaders are read with `WaveReadLaneFirst`
-/// before `createHandleFromHeap`: on by default on RDNA 2, overrideable via `LARP_HEAP_FIRST_LANE=0|1`.
-pub fn heap_first_lane() -> bool {
-    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+/// In which programs a heap index that is not marked non-uniform is read as
+/// one value for the wave (`WaveReadLaneFirst`) before its handle is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapFirstLane {
+    Off,
+    /// Pixel programs only (RX 6000 / RDNA 2 default: avoids handing compute
+    /// or mesh lanes another lane's descriptor slot; wizardslop `e32cea6`).
+    Pixel,
+    All,
+}
+
+impl HeapFirstLane {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Pixel => "pixel",
+            Self::All => "all",
         }
     }
 }
 
-/// Whether dynamic heap indices in compute shaders are marked `NonUniformResourceIndex = true`
-/// (instead of `WaveReadLaneFirst` + uniform): on by default on RDNA 2 (fixes RX 6000 compute
-/// page faults such as `3e28ebd6128bd351`), overrideable via `LARP_COMPUTE_NONUNIFORM=0|1`.
-pub fn compute_nonuniform_heap() -> bool {
-    match std::env::var("LARP_COMPUTE_NONUNIFORM").ok().as_deref().map(str::trim) {
+/// Which programs mark dynamic heap indices `NonUniformResourceIndex = true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeapNonuniform {
+    Off,
+    Compute,
+    All,
+    Programs(Vec<u64>),
+}
+
+impl HeapNonuniform {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Off => "0".to_owned(),
+            Self::Compute => "compute".to_owned(),
+            Self::All => "all".to_owned(),
+            Self::Programs(list) => list
+                .iter()
+                .map(|h| format!("{h:016x}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+}
+
+/// Known RDNA 2 compute shaders whose dynamic heap indices diverge across lanes
+/// and must be marked `NonUniformResourceIndex = true` (isolated on RX 6650 XT
+/// and RX 6700/6800 XT).
+const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
+
+fn is_rdna2() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LARP_HEAP_FIRST_LANE=0|1|pixel|all` (default: `pixel` on RDNA 2, `0` elsewhere).
+pub fn heap_first_lane() -> HeapFirstLane {
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1" | "pixel") => HeapFirstLane::Pixel,
+        Some("all") => HeapFirstLane::All,
+        Some("0") => HeapFirstLane::Off,
+        _ => {
+            if is_rdna2() {
+                HeapFirstLane::Pixel
+            } else {
+                HeapFirstLane::Off
+            }
+        }
+    }
+}
+
+/// `LARP_HEAP_NONUNIFORM=0|compute|all|<hex>,...` (default: `RDNA2_NONUNIFORM`
+/// on RDNA 2, `0` elsewhere). Also respects legacy `LARP_COMPUTE_NONUNIFORM=1`.
+pub fn heap_nonuniform() -> &'static HeapNonuniform {
+    static CHOICE: std::sync::OnceLock<HeapNonuniform> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_HEAP_NONUNIFORM") {
+            let s = raw.trim();
+            match s {
+                "0" => return HeapNonuniform::Off,
+                "compute" => return HeapNonuniform::Compute,
+                "all" => return HeapNonuniform::All,
+                "" => {}
+                other => {
+                    let list: Vec<u64> = other
+                        .split(',')
+                        .filter_map(|p| u64::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+                        .collect();
+                    if !list.is_empty() {
+                        return HeapNonuniform::Programs(list);
+                    }
+                }
+            }
+        }
+        if std::env::var("LARP_COMPUTE_NONUNIFORM").ok().as_deref().map(str::trim) == Some("1") {
+            return HeapNonuniform::Compute;
+        }
+        if is_rdna2() {
+            HeapNonuniform::Programs(RDNA2_NONUNIFORM.to_vec())
+        } else {
+            HeapNonuniform::Off
+        }
+    })
+}
+
+/// `LARP_DEFER_DISCARDS=0|1`: unifies pixel-shader early `discard; ret` exits
+/// into a single exit block (`Module::unify_pixel_discards`, `larp-amd` PR #61).
+/// On by default on AMD GPUs, off on NVIDIA.
+pub fn defer_pixel_discards() -> bool {
+    match std::env::var("LARP_DEFER_DISCARDS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        }
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -12339,6 +12428,22 @@ impl<'a> Lower<'a> {
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
+            // An f16 second half that writes the high half of the register this
+            // first half wrote keeps the low half as it was (reused VGPR), so
+            // give the register a defined value (0) instead of failing.
+            let name = inst.name();
+            if name == "v_interp_p1_f32" || name == "v_interp_p1ll_f16" {
+                let dst = match &inst.fields {
+                    Fields::Vintrp { dst, .. } => Some(*dst),
+                    Fields::Valu(v) => v.dst,
+                    _ => None,
+                };
+                if let Some(Operand::Vector { reg, .. }) = dst {
+                    let zero = self.s.m.i32(0);
+                    self.write(inst, Reg::V(reg), zero, None);
+                    return Ok(());
+                }
+            }
             return Err("the first half of an interpolation");
         };
         let name = inst.name();
@@ -12492,7 +12597,23 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if let Fields::Valu(v) = &inst.fields {
+                        // omod, then clamp, before rounding to 16 bits; op_sel[3]
+                        // picks the destination half (fixes blocky smoke/fire/blood,
+                        // VIctory e29391f / larp Issue #597).
+                        let (omod, clamp) = (v.omod, v.clamp);
+                        if omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if clamp {
+                            f = self.unary(7, f);
+                        }
+                        let lo = to_f16(self, f);
+                        return self.write_half(inst, lo, None);
+                    }
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
