@@ -168,14 +168,18 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Gated behind `LARP_RT_COUNTS` so release builds avoid global L2 atomic
+// contention on `u252` across every active wave.
 void rt_count(uint i, bool lanes)
 {
+#ifdef LARP_RT_COUNTS
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
