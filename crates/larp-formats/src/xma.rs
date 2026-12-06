@@ -63,6 +63,16 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// Metadata returned by [`read_frame_into`].
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -105,14 +115,15 @@ impl Cursor<'_> {
             return Some(0);
         }
         let in_packet = self.pos % PACKET_BITS;
-        if n <= 24 && in_packet > 0 && in_packet + (n as usize) <= PACKET_BITS {
-            let byte = self.pos >> 3;
-            if let Some(chunk) = self.data.get(byte..byte + 4) {
-                let shift = self.pos & 7;
-                let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                self.pos += n as usize;
-                return Some((raw << shift) >> (32 - n));
-            }
+        if n <= 24
+            && in_packet > 0
+            && in_packet + (n as usize) <= PACKET_BITS
+            && let Some(chunk) = self.data.get((self.pos >> 3)..(self.pos >> 3) + 4)
+        {
+            let shift = self.pos & 7;
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.pos += n as usize;
+            return Some((raw << shift) >> (32 - n));
         }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
@@ -138,15 +149,19 @@ impl Cursor<'_> {
     }
 }
 
-/// Reads the frame starting at bit `start` (a frame start inside a packet's
-/// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+/// Reads the frame starting at bit `start` into `out` (cleared and reused),
+/// returning its length and next-frame offset.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    let need = bits.div_ceil(8);
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -185,11 +200,19 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
+    Some(FrameMeta { bits, start, next })
+}
+
+/// Reads the frame starting at bit `start` (a frame start inside a packet's
+/// payload) of `data`, a buffer of whole packets of one stream.
+pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
     Some(Frame {
         data: out,
-        bits,
-        start,
-        next,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
     })
 }
 
@@ -2419,5 +2442,36 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    #[test]
+    fn read_frame_into_reuses_buffer_and_matches_read_frame() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        // Two packets with header frames=2, first_frame_bit=0, skip=0.
+        data[0..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        // Write two simple frames in packet 0 at bit 32 (40 bits) and bit 72 (48 bits).
+        let write_len = |buf: &mut [u8], bit_pos: usize, len: u16| {
+            for b in 0..15 {
+                let bit = ((len >> (14 - b)) & 1) as u8;
+                let p = bit_pos + b;
+                buf[p / 8] |= bit << (7 - (p % 8));
+            }
+        };
+        write_len(&mut data, 32, 40);
+        data[6] = 0xAB;
+        write_len(&mut data, 72, 48);
+        data[12] = 0xCD;
+        let mut scratch = Vec::new();
+        let m0 = read_frame_into(&data, 32, &mut scratch).unwrap();
+        let f0 = read_frame(&data, 32).unwrap();
+        assert_eq!((m0.bits, m0.start, m0.next), (f0.bits, f0.start, f0.next));
+        assert_eq!(scratch, f0.data);
+        let cap = scratch.capacity();
+        let m1 = read_frame_into(&data, m0.next.unwrap(), &mut scratch).unwrap();
+        let f1 = read_frame(&data, f0.next.unwrap()).unwrap();
+        assert_eq!((m1.bits, m1.start, m1.next), (f1.bits, f1.start, f1.next));
+        assert_eq!(scratch, f1.data);
+        assert_eq!(scratch.capacity(), cap);
     }
 }
