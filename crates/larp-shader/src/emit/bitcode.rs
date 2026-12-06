@@ -317,6 +317,30 @@ impl Module {
         }
     }
 
+    /// The value of `v` if it is an integer constant or a sum of them (32
+    /// bits, wrapping), looked through at most 8 adds deep.
+    pub fn int_sum(&self, v: V) -> Option<u32> {
+        fn sum(m: &Module, v: V, depth: u32) -> Option<u32> {
+            match m.add_operands(v) {
+                Some(_) if depth == 0 => None,
+                Some((a, b)) => Some(sum(m, a, depth - 1)?.wrapping_add(sum(m, b, depth - 1)?)),
+                None => m.int_value(v).map(|x| x as u32),
+            }
+        }
+        sum(self, v, 8)
+    }
+
+    /// The operands of `v` if it is an integer add (`a + b`).
+    pub fn add_operands(&self, v: V) -> Option<(V, V)> {
+        match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => Some((a, b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

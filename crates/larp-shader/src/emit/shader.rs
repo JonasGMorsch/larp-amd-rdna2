@@ -330,6 +330,15 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Byte offsets known to lie below [`CONSTANTS_REACH`] (the start of a
+    /// table's constants): adding a constant below 2^16 to one cannot wrap,
+    /// so [`Shader::op`] may bound such a sum by its base.
+    pub bounded: std::collections::HashSet<V>,
+    /// The bytes a raw view begins early by (`lower.rs` `view_shift`):
+    /// below `CONSTANTS_REACH`, so a constant below 2^16 added to one
+    /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
+    /// is shared by loads far apart, which keeps it live across them.)
+    pub shifts: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -416,6 +425,8 @@ impl Shader {
             lds: None,
             main,
             entry,
+            bounded: Default::default(),
+            shifts: Default::default(),
         }
     }
 
@@ -494,6 +505,9 @@ impl Shader {
                     let mut all = args.to_vec();
                     all[at] = if let Some((_, k)) = self.m.int_k(args[at]) {
                         self.m.i32(k.min(u64::from(most)) as u32)
+                    } else if matches!(opcode, 139 | 140) {
+                        // (Byte offsets only: an element index wraps by other steps.)
+                        self.bound(block, args[at], most)
                     } else {
                         let last = self.m.i32(most);
                         self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
@@ -516,6 +530,53 @@ impl Shader {
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// `min(x, most)` for [`Shader::op`]'s bound (`dx.op.binary` UMin). Of
+    /// a sum `base + k` with a constant `k`, the bound is put on the base:
+    /// `min(base, CONSTANTS_REACH) + k` for a [`Shader::bounded`] or
+    /// [`Shader::shifts`] base (below that already, so the sum cannot
+    /// wrap), else `min(base, most - 64) + k` for `k` below 64 (the dwords
+    /// of one console load, which differ from the sum's bound only for a
+    /// base within 64 bytes below 2^32: the load then reads nothing where
+    /// it would read bytes past offset 0). The loads of one base then differ by
+    /// constants alone, and the host compiler merges them and takes the
+    /// constant as the instruction's offset, as the console code does,
+    /// instead of a bound per dword.
+    fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+        let i32t = self.t.i32;
+        let split = self.m.add_operands(x).and_then(|(a, b)| {
+            let k = |v: V| self.m.int_sum(v);
+            match (k(a), k(b)) {
+                (_, Some(k)) => Some((a, k)),
+                (Some(k), _) => Some((b, k)),
+                _ => None,
+            }
+        });
+        // One bound per base, whatever `k`: a base known to lie below
+        // `CONSTANTS_REACH` keeps that bound (it changes nothing there, and
+        // `k` up to `most - CONSTANTS_REACH` keeps the sum within `most`);
+        // any other, 64 below `most`. (A sum between that and `most` is past
+        // every host buffer either way: the largest raw view shows
+        // `CONSTANTS_REACH` bytes.)
+        if let Some((base, k)) = split
+            && k > 0
+        {
+            let reach = CONSTANTS_REACH as u32;
+            let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
+                (reach, most - reach)
+            } else {
+                (most - 64, 63)
+            };
+            if k <= most_k {
+                let last = self.m.i32(last);
+                let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, last]);
+                let k = self.m.i32(k);
+                return self.m.bin(block, super::bitcode::Bin::Add, v, k);
+            }
+        }
+        let last = self.m.i32(most);
+        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last])
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
