@@ -40,6 +40,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $notes = Join-Path 'release-notes' '${{ github.ref_name }}.md'
-          $ghArgs = @('${{ github.ref_name }}', "out\larp-rdna2-${{ github.ref_name }}.zip", "out\larp-rdna2-${{ github.ref_name }}.zip.sha256", '--title', '${{ github.ref_name }}')
+          $ghArgs = @('${{ github.ref_name }}', "out\larp-amd-rdna2-${{ github.ref_name }}.zip", "out\larp-amd-rdna2-${{ github.ref_name }}.zip.sha256", '--title', '${{ github.ref_name }}')
           if (Test-Path $notes) { $ghArgs += @('--notes-file', $notes) } else { $ghArgs += '--generate-notes' }
           gh release create @ghArgs

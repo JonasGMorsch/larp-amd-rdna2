@@ -8,7 +8,7 @@
 # forbids subjecting it to an open-source license, and it does nothing on AMD cards) and
 # D3D12SDKLayers.dll (Microsoft: the debug layer is not to be installed on users' machines).
 #
-# Out: out\Larp\ and out\larp-rdna2-<Version>.zip with its .sha256. Nothing of the game, no
+# Out: out\Larp\ and out\larp-amd-rdna2-<Version>.zip with its .sha256. Nothing of the game, no
 # cache\, data\ or logs\ ever goes in.
 param(
     [Parameter(Mandatory)][string]$Version,
@@ -78,7 +78,7 @@ Set-Content -Encoding utf8 (Join-Path $larp 'SOURCE.txt') @(
     "commit $commit"
 )
 
-$zip = Join-Path $out "larp-rdna2-$Version.zip"
+$zip = Join-Path $out "larp-amd-rdna2-$Version.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $larp -DestinationPath $zip -CompressionLevel Optimal
 $zipHash = (Get-FileHash -Algorithm SHA256 $zip).Hash
