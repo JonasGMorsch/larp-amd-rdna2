@@ -1,0 +1,82 @@
+THIRD-PARTY NOTICES
+===================
+
+bin\larp.exe is GPL-3.0-or-later (LICENSE.txt). The files below are not part
+of it: they are unmodified third-party libraries shipped beside it, each under
+its own license.
+
+
+AMD FidelityFX SDK
+------------------
+Files: bin\fsr\amd_fidelityfx_loader_dx12.dll
+       bin\fsr\amd_fidelityfx_upscaler_dx12.dll
+       bin\fsr\amd_fidelityfx_framegeneration_dx12.dll
+Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+        (license: docs/license.md, where these signedbin files are listed
+        under the following license)
+
+Copyright (C) Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+SDL 3
+-----
+File: bin\SDL3.dll
+Source: https://github.com/libsdl-org/SDL
+
+Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+
+Microsoft DirectX 12 Agility SDK runtime
+----------------------------------------
+File: bin\D3D12\D3D12Core.dll
+Source: the Microsoft.Direct3D.D3D12 package on nuget.org
+Copyright (C) Microsoft Corporation. Distributed under the Microsoft Software
+License Terms for Microsoft DirectX that come with that package. Microsoft
+grants no rights beyond them to the recipient of this package.
+
+
+Microsoft Visual C++ runtime
+----------------------------
+Files: bin\msvcp140.dll, bin\vcruntime140.dll, bin\vcruntime140_1.dll
+Copyright (C) Microsoft Corporation. Distributable Code of Microsoft Visual
+Studio, distributed under its license terms.
+
+
+Not included
+------------
+NVIDIA DLSS is not shipped: its license does not allow distribution with
+GPL software, and it only runs on NVIDIA cards.

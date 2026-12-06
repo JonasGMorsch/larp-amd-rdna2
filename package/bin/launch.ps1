@@ -41,7 +41,6 @@ Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_FRAME_RATE = $opt['frame_rate']
-$env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_FSR_VERSION = '4'
 $env:LARP_FSR_AUTO_EXPOSURE = '0'
@@ -70,8 +69,7 @@ if ($Preload) { $env:LARP_PRELOAD = '1' }
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
-# Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
-# $env:LARP_MFG_UNLOCKER = '1'
+# Optional: uncomment for HDR10 output:
 # $env:LARP_HDR = '1'
 
 $logs = Join-Path $here 'logs'

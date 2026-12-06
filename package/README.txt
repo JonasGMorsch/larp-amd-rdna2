@@ -47,6 +47,7 @@ SOURCE AND CREDITS
 ------------------
 The complete source of bin\larp.exe, and the credits for every change this
 build carries, are in the repository named in SOURCE.txt.
-NVIDIA, AMD and Microsoft files in bin\dlss, bin\fsr and bin\D3D12, the
-Visual C++ runtime DLLs and bin\SDL3.dll (SDL 3, zlib license, used for
-DualSense / DualShock 4) are under their own licenses, not the GPL.
+The AMD FidelityFX files in bin\fsr, Microsoft's D3D12Core.dll in
+bin\D3D12 and Visual C++ runtime DLLs, and bin\SDL3.dll (SDL 3, used for
+DualSense / DualShock 4) are under their own licenses, not the GPL: see
+THIRD-PARTY-NOTICES.txt. NVIDIA DLSS is not included (AMD build).

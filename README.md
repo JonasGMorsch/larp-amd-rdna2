@@ -101,6 +101,9 @@ The upstream README (setup, troubleshooting, exit codes, controls) is kept in
 - **[XCL](https://github.com/ivall/xcl)** by ivall (`GPL-2.0-only`) — behavioural reference upstream; no code from it.
 - Every author in the table above.
 
-Licensed under **GPL-3.0-or-later**, as upstream. See [LICENSE](LICENSE). The NVIDIA, AMD and
-Microsoft libraries in release packages (`bin\dlss`, `bin\fsr`, `bin\D3D12`) and `bin\SDL3.dll`
-(SDL 3, zlib license) are under their own licenses, not the GPL.
+Licensed under **GPL-3.0-or-later**, as upstream. See [LICENSE](LICENSE). The third-party
+libraries in release packages are under their own licenses, not the GPL; each package lists them
+with their notices in `THIRD-PARTY-NOTICES.txt`: AMD FidelityFX (`bin\fsr`, MIT), Microsoft's
+DirectX 12 Agility SDK runtime (`bin\D3D12\D3D12Core.dll`) and Visual C++ runtime, and SDL 3
+(`bin\SDL3.dll`, zlib). Packages carry no NVIDIA DLSS files: their license does not allow
+distribution with GPL software, and DLSS needs an NVIDIA card. On an NVIDIA card, use upstream.

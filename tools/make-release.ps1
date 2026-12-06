@@ -3,8 +3,10 @@
 #   tools\make-release.ps1 -Version v1.0.0 -Vendor <folder> [-Repo owner/name] [-SkipBuild]
 #
 # -Vendor is a folder with the files this repository does not hold (third-party, own licenses):
-#   dlss\  fsr\  D3D12\  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll  SDL3.dll
-# They are copied into Larp\bin\ as they are.
+#   fsr\  D3D12\D3D12Core.dll  msvcp140.dll  vcruntime140.dll  vcruntime140_1.dll  SDL3.dll
+# They are copied into Larp\bin\ as they are. Never packaged: NVIDIA's DLSS (its license
+# forbids subjecting it to an open-source license, and it does nothing on AMD cards) and
+# D3D12SDKLayers.dll (Microsoft: the debug layer is not to be installed on users' machines).
 #
 # Out: out\Larp\ and out\larp-rdna2-<Version>.zip with its .sha256. Nothing of the game, no
 # cache\, data\ or logs\ ever goes in.
@@ -18,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$vendorItems = 'dlss', 'fsr', 'D3D12', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'SDL3.dll'
+$vendorItems = 'fsr', 'D3D12\D3D12Core.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'SDL3.dll'
 foreach ($item in $vendorItems) {
     if (-not (Test-Path (Join-Path $Vendor $item))) { throw "vendor folder lacks $item ($Vendor)" }
 }
@@ -42,14 +44,19 @@ New-Item -ItemType Directory -Force (Join-Path $larp 'bin\shader-replace') | Out
 Copy-Item -Recurse -Force (Join-Path $root 'package\*') $larp
 Copy-Item -Force $exe (Join-Path $larp 'bin\larp.exe')
 Copy-Item -Force (Join-Path $replace '*') (Join-Path $larp 'bin\shader-replace')
-foreach ($item in $vendorItems) { Copy-Item -Recurse -Force (Join-Path $Vendor $item) (Join-Path $larp 'bin') }
+New-Item -ItemType Directory -Force (Join-Path $larp 'bin\D3D12') | Out-Null
+foreach ($item in $vendorItems) {
+    $parent = Split-Path -Parent $item
+    $to = if ($parent) { Join-Path $larp "bin\$parent" } else { Join-Path $larp 'bin' }
+    Copy-Item -Recurse -Force (Join-Path $Vendor $item) $to
+}
 Copy-Item -Force (Join-Path $root 'LICENSE') (Join-Path $larp 'LICENSE.txt')
 
 # Only what the build made: never a shader translated from the title's own.
 $foreign = Get-ChildItem (Join-Path $larp 'bin\shader-replace') -File |
     Where-Object { -not (Test-Path (Join-Path $replace $_.Name)) }
 if ($foreign) { throw "not made by the build: $($foreign.Name -join ', ')" }
-foreach ($bad in 'cache', 'data', 'logs', 'game-dir.txt', 'controls.ini') {
+foreach ($bad in 'cache', 'data', 'logs', 'game-dir.txt', 'controls.ini', 'bin\dlss', 'bin\D3D12\D3D12SDKLayers.dll') {
     if (Test-Path (Join-Path $larp $bad)) { throw "$bad must not be packaged" }
 }
 
