@@ -768,6 +768,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::shadow::trim_snapshot_pool();
     crate::shadow::trim_staging();
+    crate::copyslab::trim_idle();
     crate::heapfeed::trim_idle();
     trim_card_work(now);
 }
