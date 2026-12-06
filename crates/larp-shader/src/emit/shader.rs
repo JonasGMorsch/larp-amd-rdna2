@@ -1806,9 +1806,17 @@ mod op_cache_tests {
         let i32t = s.t.i32;
         let res_ret = s.t.res_ret;
         let voidt = s.t.void;
+        // A lane's own offsets: our `op` folds a constant offset's clamp, so
+        // only a dynamic one emits the `binary.i32` the slow path writes.
+        let tid = if use_fast {
+            s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero])
+        } else {
+            slow_op(&mut s, b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero])
+        };
         let mut acc = zero;
         for step in 0..16u32 {
-            let off = s.m.i32(step * 4);
+            let k = s.m.i32(step * 4);
+            let off = s.m.bin(b, Bin::Add, tid, k);
             let loaded = if use_fast {
                 s.op(b, "bufferLoad.i32", Attr::ReadOnly, res_ret, 68, &[h_srv, off, undef])
             } else {
@@ -1824,7 +1832,8 @@ mod op_cache_tests {
             };
             acc = s.m.bin(b, Bin::Add, sum, one);
         }
-        let store_off = s.m.i32(64);
+        let k = s.m.i32(64);
+        let store_off = s.m.bin(b, Bin::Add, tid, k);
         if use_fast {
             s.op(b, "bufferStore.i32", Attr::NoUnwind, voidt, 69, &[h_uav, store_off, undef, acc, acc, acc, acc, mask]);
         } else {
