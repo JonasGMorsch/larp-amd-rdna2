@@ -1397,6 +1397,15 @@ fn workers() -> bool {
 /// Starts one pipeline worker. A worker the driver's compiler crashes under
 /// never returns (see [`guard_start`]): `lost` replaces it with one of
 /// these.
+///
+/// Whether the workers wait below the title's streaming thread, which runs
+/// below normal itself (the module `placement` lifts the title's idle
+/// threads to it). `LARP_PIPELINE_LOWEST=0`: level with it.
+fn pipelines_lowest() -> bool {
+    static LOWEST: OnceLock<bool> = OnceLock::new();
+    *LOWEST.get_or_init(|| std::env::var_os("LARP_PIPELINE_LOWEST").is_none_or(|v| v != "0"))
+}
+
 fn spawn_worker() -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
@@ -1405,11 +1414,17 @@ fn spawn_worker() -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
-        // Below the title's own threads (loading, recording).
+        // Below the title's own threads (loading, recording), and below the
+        // title's streaming thread (which `placement` lifts to below normal).
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let priority = if pipelines_lowest() {
+                THREAD_PRIORITY_LOWEST
+            } else {
+                THREAD_PRIORITY_BELOW_NORMAL
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), priority);
         }
         loop {
             let asked = Instant::now();

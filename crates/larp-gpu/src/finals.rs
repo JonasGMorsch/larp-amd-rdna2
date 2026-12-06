@@ -37,7 +37,10 @@
 //! with the title's callers of the event that made the range final.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The classes of final ranges.
@@ -99,7 +102,7 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
 #[inline]
 fn touches_class(class: Class, from: usize, to: usize) -> bool {
     let s = &SPAN[class as usize];
-    from < to && from < s[1].load(Relaxed) && to > s[0].load(Relaxed)
+    from < to && from < s[1].load(Acquire) && to > s[0].load(Acquire)
 }
 
 /// Whether `[from, to)` may share a byte with a final range. No lock.
@@ -191,30 +194,41 @@ fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: En
     let Some(first) = first_overlap(map, from, to) else {
         return;
     };
-    let starts: Vec<usize> = map.range(first..to).map(|(&s, _)| s).collect();
-    #[cfg(feature = "diagnostics")]
-    let gone: Vec<Arc<Final>> = starts.into_iter().filter_map(|s| map.remove(&s)).collect();
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        for s in starts {
-            map.remove(&s);
+    let mut iter = map.range(first..to).map(|(&s, _)| s);
+    let Some(first_start) = iter.next() else {
+        return;
+    };
+    let second = iter.next();
+    if second.is_none() {
+        if let Some(removed) = map.remove(&first_start) {
+            gone_one(&removed, why);
         }
-        let _ = why;
+        return;
     }
-    #[cfg(feature = "diagnostics")]
-    gone_for(&gone, why);
+    let mut starts = Vec::with_capacity(4);
+    starts.push(first_start);
+    starts.push(second.unwrap());
+    starts.extend(iter);
+    for s in starts {
+        if let Some(removed) = map.remove(&s) {
+            gone_one(&removed, why);
+        }
+    }
 }
 
-/// Diagnostics: `gone` stopped being final for `why`.
-#[cfg(feature = "diagnostics")]
-fn gone_for(gone: &[Arc<Final>], why: Ended) {
-    for f in gone {
+/// Diagnostics: `f` stopped being final for `why`.
+#[inline]
+fn gone_one(f: &Final, why: Ended) {
+    #[cfg(feature = "diagnostics")]
+    {
         counts::gone(f.class, f.end - f.start);
         counts::ended(f.class, why);
         if f.class == Class::WcHeap && matches!(why, Ended::CopiedBack | Ended::Written) {
             crate::wcheap::ended_by_us(f);
         }
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (f, why);
 }
 
 /// Ends the final ranges sharing a byte with `[from, to)`, counted under
@@ -261,22 +275,41 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
         return;
     }
     let mut map = finals_mut();
-    let starts: Vec<usize> = map
+    let mut iter = map
         .range(origin..)
         .take_while(|(_, f)| f.class == class && f.origin == origin)
-        .map(|(&start, _)| start)
-        .collect();
-    #[cfg(feature = "diagnostics")]
-    let gone: Vec<Arc<Final>> = starts.into_iter().filter_map(|s| map.remove(&s)).collect();
-    #[cfg(not(feature = "diagnostics"))]
-    for s in starts {
-        map.remove(&s);
+        .map(|(&start, _)| start);
+    let Some(first) = iter.next() else {
+        return;
+    };
+    let second = iter.next();
+    if second.is_none() {
+        let removed = map.remove(&first);
+        drop(map);
+        if let Some(f) = removed {
+            gone_one(&f, why);
+        }
+        return;
     }
-    drop(map);
+    let mut starts = Vec::with_capacity(4);
+    starts.push(first);
+    starts.push(second.unwrap());
+    starts.extend(iter);
     #[cfg(feature = "diagnostics")]
-    gone_for(&gone, why);
+    {
+        let gone: Vec<Arc<Final>> = starts.into_iter().filter_map(|s| map.remove(&s)).collect();
+        drop(map);
+        for f in &gone {
+            gone_one(f, why);
+        }
+    }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = why;
+    {
+        for s in starts {
+            map.remove(&s);
+        }
+        let _ = why;
+    }
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
@@ -309,8 +342,8 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
         }),
     );
     let span = &SPAN[class as usize];
-    span[0].fetch_min(start, Relaxed);
-    span[1].fetch_max(end, Relaxed);
+    span[0].fetch_min(start, Release);
+    span[1].fetch_max(end, Release);
     generation
 }
 
@@ -354,6 +387,45 @@ pub(crate) fn remapped(at: usize, len: usize) {
 #[derive(Default)]
 pub(crate) struct Held(Mutex<BTreeMap<usize, (u64, Vec<(usize, usize)>)>>);
 
+/// Inserts `[a, b)` into sorted, disjoint `parts` in place, coalescing any
+/// touching or overlapping intervals without allocating a temporary `Vec`.
+fn insert_merged(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if a >= b {
+        return;
+    }
+    if let Some(last) = parts.last_mut() {
+        if a > last.1 {
+            parts.push((a, b));
+            return;
+        }
+        if a >= last.0 {
+            last.1 = last.1.max(b);
+            return;
+        }
+    } else {
+        parts.push((a, b));
+        return;
+    }
+    // First interval whose end reaches or passes `a`.
+    let idx = parts.partition_point(|&(_, y)| y < a);
+    let mut lo = a;
+    let mut hi = b;
+    let mut end_idx = idx;
+    while end_idx < parts.len() && parts[end_idx].0 <= hi {
+        lo = lo.min(parts[end_idx].0);
+        hi = hi.max(parts[end_idx].1);
+        end_idx += 1;
+    }
+    if end_idx == idx {
+        parts.insert(idx, (lo, hi));
+    } else {
+        parts[idx] = (lo, hi);
+        if end_idx > idx + 1 {
+            parts.drain(idx + 1..end_idx);
+        }
+    }
+}
+
 impl Held {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, (u64, Vec<(usize, usize)>)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -374,29 +446,7 @@ impl Held {
             // here is not its bytes.
             return;
         }
-        let parts = &mut entry.1;
-        if let Some(last) = parts.last_mut()
-            && a >= last.0
-        {
-            if a <= last.1 {
-                last.1 = last.1.max(b);
-            } else {
-                parts.push((a, b));
-            }
-            return;
-        }
-        parts.push((a, b));
-        parts.sort_unstable();
-        let mut w = 0usize;
-        for r in 1..parts.len() {
-            if parts[r].0 <= parts[w].1 {
-                parts[w].1 = parts[w].1.max(parts[r].1);
-            } else {
-                w += 1;
-                parts[w] = parts[r];
-            }
-        }
-        parts.truncate(w + 1);
+        insert_merged(&mut entry.1, a, b);
     }
 
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
@@ -419,6 +469,16 @@ impl Held {
 /// (which are sorted and disjoint). Zero allocations.
 #[inline]
 fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
+    if a >= b {
+        return;
+    }
+    // Common steady-state hit: the single stored interval covers `[a, b)`.
+    if let [(x, y)] = parts
+        && *x <= a
+        && b <= *y
+    {
+        return;
+    }
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -432,7 +492,7 @@ fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl
         }
         at = at.max(y);
         if at >= b {
-            break;
+            return;
         }
     }
     if at < b {
@@ -487,15 +547,24 @@ pub(crate) fn refresh(
         };
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        // Bounded to `from..to` in O(log |h| + k) instead of scanning all of `h`.
-        let mut stale: Vec<usize> = Vec::new();
+        // Bounded to `from..to` in O(log |h| + k) instead of scanning all of `h`,
+        // without allocating when 0 or 1 stale entry is found.
+        let mut stale_first: Option<usize> = None;
+        let mut stale_rest: Vec<usize> = Vec::new();
         for (&start, &(generation, _)) in h.range(from..to) {
             if !map.get(&start).is_some_and(|f| f.generation == generation) {
-                stale.push(start);
+                if stale_first.is_none() {
+                    stale_first = Some(start);
+                } else {
+                    stale_rest.push(start);
+                }
             }
         }
-        for start in stale {
-            h.remove(&start);
+        if let Some(first_stale) = stale_first {
+            h.remove(&first_stale);
+            for start in stale_rest {
+                h.remove(&start);
+            }
         }
         let mut at = from;
         for (_, f) in map.range(first..to) {
@@ -509,7 +578,8 @@ pub(crate) fn refresh(
             }
             let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
             if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+                entry.0 = f.generation;
+                entry.1.clear();
             }
             #[cfg(feature = "diagnostics")]
             let mut taking = 0usize;
@@ -958,5 +1028,95 @@ mod tests {
         // Cleanup global state.
         end_origin(Class::Streamed, base, Ended::Released);
         assert!(!in_class(Class::Streamed, base + 0x1500));
+    }
+
+    #[test]
+    fn insert_merged_coalesces_all_interval_cases_in_place() {
+        let mut parts = Vec::new();
+        insert_merged(&mut parts, 100, 100);
+        assert!(parts.is_empty());
+
+        insert_merged(&mut parts, 100, 200);
+        insert_merged(&mut parts, 300, 400);
+        assert_eq!(parts, vec![(100, 200), (300, 400)]);
+
+        insert_merged(&mut parts, 10, 50);
+        assert_eq!(parts, vec![(10, 50), (100, 200), (300, 400)]);
+
+        insert_merged(&mut parts, 400, 450);
+        assert_eq!(parts, vec![(10, 50), (100, 200), (300, 450)]);
+
+        insert_merged(&mut parts, 120, 180);
+        assert_eq!(parts, vec![(10, 50), (100, 200), (300, 450)]);
+
+        insert_merged(&mut parts, 200, 300);
+        assert_eq!(parts, vec![(10, 50), (100, 450)]);
+
+        insert_merged(&mut parts, 0, 500);
+        assert_eq!(parts, vec![(0, 500)]);
+
+        let mut mid = vec![(10, 20), (50, 60)];
+        insert_merged(&mut mid, 30, 40);
+        assert_eq!(mid, vec![(10, 20), (30, 40), (50, 60)]);
+    }
+
+    #[test]
+    fn for_each_missing_matches_reference_across_layouts() {
+        fn collect_missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for_each_missing(parts, a, b, |x, y| out.push((x, y)));
+            out
+        }
+
+        assert_eq!(collect_missing(&[], 10, 50), vec![(10, 50)]);
+        assert_eq!(collect_missing(&[(0, 100)], 10, 50), vec![]);
+        assert_eq!(collect_missing(&[(20, 40)], 10, 50), vec![(10, 20), (40, 50)]);
+        assert_eq!(
+            collect_missing(&[(0, 5), (15, 25), (35, 45), (60, 70)], 10, 50),
+            vec![(10, 15), (25, 35), (45, 50)]
+        );
+        assert_eq!(collect_missing(&[(10, 30), (30, 50)], 10, 50), vec![]);
+    }
+
+    #[test]
+    fn concurrent_make_end_in_class_and_refresh_stress() {
+        // Use a disjoint high address range so parallel tests cannot collide.
+        let base = 0x6600_0000_0000usize;
+        let held = Held::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let held_ref = &held;
+        let stop_ref = &stop;
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for round in 0..200usize {
+                    let slot = round % 32;
+                    let a = base + slot * 0x2000;
+                    let b = a + 0x1000;
+                    make(Class::WcHeap, a, b, base + (slot / 4) * 0x8000, "stress");
+                    if round % 3 == 0 {
+                        end(a, b, Ended::LockOpened);
+                    }
+                    if round % 17 == 0 {
+                        end_origin(Class::WcHeap, base + (slot / 4) * 0x8000, Ended::BufferReleased);
+                    }
+                }
+                stop_ref.store(true, Release);
+            });
+
+            for r in 0..4usize {
+                s.spawn(move || {
+                    let mut i = r;
+                    while !stop_ref.load(Acquire) {
+                        let slot = i % 32;
+                        let a = base + slot * 0x2000;
+                        let _ = in_class(Class::WcHeap, a + 0x100);
+                        let _ = refresh(held_ref, a, a + 0x2000, Path::Refresh, |x, y| y - x);
+                        i += 1;
+                    }
+                });
+            }
+        });
+        end(base, base + 32 * 0x2000, Ended::Released);
     }
 }

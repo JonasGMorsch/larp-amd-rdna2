@@ -2,6 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -36,7 +37,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -60,6 +61,24 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Fast-path mirror of `!WAITING.is_empty()`, always updated under [`WAITING`]
+/// with `SeqCst` so empty [`release_held`] / [`release_held_at_present`] calls
+/// return with a single load instead of locking [`WAITING`].
+static WAITING_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+fn waiting_add(q: usize) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&q) {
+        waiting.push(q);
+    }
+    WAITING_NONEMPTY.store(true, Ordering::SeqCst);
+}
+
+fn waiting_remove(q: usize) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&w| w != q);
+    WAITING_NONEMPTY.store(!waiting.is_empty(), Ordering::SeqCst);
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -75,8 +94,8 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// wait), which any caller that could send work needs as well, so a
 /// narrower lock would free no one to send. It also keeps a queue from
 /// being freed while a pass reads it from its copy of [`WAITING`]
-/// ([`release`]).
-static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// ([`release`]), and holds the reusable snapshot buffer for [`drain_held`].
+static RELEASING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 /// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
 static RECHECK: AtomicBool = AtomicBool::new(false);
@@ -105,7 +124,7 @@ pub(crate) enum Releaser {
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted only when contended.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, Vec<usize>> {
     match RELEASING.try_lock() {
         Ok(one) => one,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -130,8 +149,58 @@ pub(crate) fn release_waited() -> [u64; 5] {
 static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-/// How often the memory of a value wait a queue stands at is read.
+/// How often the memory of a value wait a queue stands at is read once a
+/// wait outlasts the short initial yield phase.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+/// Brief yielding window right after waking on `STANDS_AT_VALUE`.
+/// `std::thread::sleep(100us)` on Windows still quantizes to ~0.5–1.0 ms
+/// (the kernel high-res timer floor), so yielding (`SwitchToThread`) briefly
+/// catches fast CPU gate stores within microseconds without busy-spinning on
+/// long GPU waits.
+const VALUE_YIELD_BUDGET: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// Checks without blocking whether any waiting queue currently stands at a
+/// memory value wait that is already satisfied.
+fn any_value_wait_met() -> bool {
+    if !WAITING_NONEMPTY.load(Ordering::SeqCst) {
+        return false;
+    }
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock()
+                .is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
+
+/// Polls `check()` immediately, then yields (`SwitchToThread`) for up to
+/// `yield_budget` before returning `false` so the caller can sleep. Returns
+/// `true` as soon as `check()` succeeds (or `false` if `still_waiting()` turns
+/// false or the budget expires).
+fn poll_with_yield(
+    mut check: impl FnMut() -> bool,
+    mut still_waiting: impl FnMut() -> bool,
+    yield_budget: std::time::Duration,
+) -> bool {
+    if check() {
+        return true;
+    }
+    if yield_budget.is_zero() {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + yield_budget;
+    loop {
+        std::thread::yield_now();
+        if check() {
+            return true;
+        }
+        if !still_waiting() || std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -150,38 +219,31 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// 60).
 fn watch_values() {
     crate::host::frame_thread();
+    let mut yield_next = false;
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
+                yield_next = true;
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        let check_met = || {
-            WAITING.try_lock().is_ok_and(|waiting| {
-                waiting.iter().any(|&q| {
-                    // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                    let held = unsafe { &(*(q as *const Queue)).held };
-                    held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-                })
-            })
-        };
-        let mut met = false;
-        for shift in 0..6 {
-            for _ in 0..(1 << shift) {
-                std::hint::spin_loop();
-            }
-            if check_met() {
-                met = true;
-                break;
-            }
-        }
-        if !met {
+        // Right after waking from idle, check immediately and yield briefly so
+        // fast CPU gate stores do not pay the ~1 ms OS timer sleep floor. If
+        // the wait persists (or `release_held` left it standing), fall back to
+        // sleeping `VALUE_WATCH` so long waits use ~0% CPU.
+        let met = if yield_next {
+            yield_next = false;
+            poll_with_yield(
+                any_value_wait_met,
+                || WAITING_NONEMPTY.load(Ordering::SeqCst),
+                VALUE_YIELD_BUDGET,
+            )
+        } else {
             std::thread::sleep(VALUE_WATCH);
-            // Without a wait for a lock a looker holds: it looks itself.
-            met = check_met();
-        }
+            any_value_wait_met()
+        };
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -319,10 +381,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        waiting_add(this as usize);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -343,16 +402,20 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+fn drain_held(all: bool, queues: &mut Vec<usize>) {
     let _ = all;
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        {
+            let waiting = lock(&WAITING);
+            queues.clear();
+            queues.extend_from_slice(&waiting);
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in queues.iter() {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -455,7 +518,7 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                waiting_remove(q);
             }
         }
         if !moved {
@@ -472,7 +535,7 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if !WAITING_NONEMPTY.load(Ordering::SeqCst) {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -492,7 +555,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(all, &mut guard);
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -509,29 +572,29 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if !WAITING_NONEMPTY.load(Ordering::SeqCst) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let mut guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    drain_held(false);
-    if !lock(&WAITING).is_empty() && late {
+    drain_held(false, &mut guard);
+    if WAITING_NONEMPTY.load(Ordering::SeqCst) && late {
         drop(guard);
         crate::host::settle_for_fence();
         guard = releasing(Releaser::Present);
-        drain_held(false);
+        drain_held(false, &mut guard);
     }
-    if !lock(&WAITING).is_empty() {
+    if WAITING_NONEMPTY.load(Ordering::SeqCst) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
-        while !lock(&WAITING).is_empty() && std::time::Instant::now() < deadline {
+        while WAITING_NONEMPTY.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             drop(guard);
             std::thread::sleep(std::time::Duration::from_micros(200));
             guard = releasing(Releaser::Present);
-            drain_held(false);
+            drain_held(false, &mut guard);
         }
     }
-    if !lock(&WAITING).is_empty() {
+    if WAITING_NONEMPTY.load(Ordering::SeqCst) {
         static STOPPED: AtomicU64 = AtomicU64::new(0);
         if STOPPED.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::warn!(
@@ -693,6 +756,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_NONEMPTY.store(!waiting.is_empty(), Ordering::SeqCst);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -862,12 +926,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            waiting_add(this as usize);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -1192,3 +1251,147 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Serializes tests that mutate global `WAITING` / `RELEASING` state.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn poll_with_yield_observes_immediate_delayed_and_cancelled_gates() {
+        let mut checks = 0usize;
+        assert!(poll_with_yield(
+            || {
+                checks += 1;
+                true
+            },
+            || true,
+            VALUE_YIELD_BUDGET,
+        ));
+        assert_eq!(checks, 1);
+
+        assert!(!poll_with_yield(|| false, || false, Duration::from_secs(1)));
+
+        let mut zero_checks = 0usize;
+        assert!(!poll_with_yield(
+            || {
+                zero_checks += 1;
+                false
+            },
+            || true,
+            Duration::ZERO,
+        ));
+        assert_eq!(zero_checks, 1);
+
+        let gate = AtomicU64::new(0);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ready.wait();
+                let target = Instant::now() + Duration::from_micros(50);
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+                gate.store(1, Ordering::Release);
+            });
+            ready.wait();
+            assert!(poll_with_yield(
+                || gate.load(Ordering::Acquire) == 1,
+                || true,
+                Duration::from_millis(50),
+            ));
+        });
+    }
+
+    #[test]
+    fn waiting_nonempty_tracks_add_remove_and_empty_fast_path() {
+        let _serial = lock(&TEST_LOCK);
+        {
+            let mut w = lock(&WAITING);
+            w.clear();
+            WAITING_NONEMPTY.store(false, Ordering::SeqCst);
+        }
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+
+        {
+            let _hold_releasing = lock(&RELEASING);
+            let _hold_waiting = lock(&WAITING);
+            release_held(false, Releaser::Queue);
+            release_held(true, Releaser::Present);
+            release_held_at_present(true);
+            assert!(!any_value_wait_met());
+        }
+
+        waiting_add(0x1000);
+        waiting_add(0x1000);
+        waiting_add(0x2000);
+        assert!(WAITING_NONEMPTY.load(Ordering::SeqCst));
+        assert_eq!(lock(&WAITING).as_slice(), &[0x1000, 0x2000]);
+
+        waiting_remove(0x1000);
+        assert!(WAITING_NONEMPTY.load(Ordering::SeqCst));
+        assert_eq!(lock(&WAITING).as_slice(), &[0x2000]);
+
+        waiting_remove(0x2000);
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+        assert!(lock(&WAITING).is_empty());
+    }
+
+    #[test]
+    fn waiting_nonempty_concurrent_add_remove_stress() {
+        let _serial = lock(&TEST_LOCK);
+        {
+            let mut w = lock(&WAITING);
+            w.clear();
+            WAITING_NONEMPTY.store(false, Ordering::SeqCst);
+        }
+
+        const THREADS: usize = 4;
+        const ITERS: usize = 500;
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                s.spawn(move || {
+                    let q = 0x10_0000 + tid * 0x100;
+                    for _ in 0..ITERS {
+                        waiting_add(q);
+                        assert!(WAITING_NONEMPTY.load(Ordering::SeqCst));
+                        waiting_remove(q);
+                    }
+                });
+            }
+        });
+
+        assert!(lock(&WAITING).is_empty());
+        assert!(!WAITING_NONEMPTY.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn held_vecdeque_preserves_fifo_wait_and_signal_order() {
+        let mut held: VecDeque<Held> = VecDeque::new();
+        for i in 0..32u64 {
+            held.push_back(Held::Wait(0x1000 + i as usize, i));
+            held.push_back(Held::Signal(0x2000 + i as usize, i + 100));
+        }
+        assert_eq!(held.len(), 64);
+        for i in 0..32u64 {
+            match held.pop_front() {
+                Some(Held::Wait(f, v)) => {
+                    assert_eq!(f, 0x1000 + i as usize);
+                    assert_eq!(v, i);
+                }
+                _ => panic!("expected Wait at index {i}"),
+            }
+            match held.pop_front() {
+                Some(Held::Signal(f, v)) => {
+                    assert_eq!(f, 0x2000 + i as usize);
+                    assert_eq!(v, i + 100);
+                }
+                _ => panic!("expected Signal at index {i}"),
+            }
+        }
+        assert!(held.is_empty());
+    }
+}
