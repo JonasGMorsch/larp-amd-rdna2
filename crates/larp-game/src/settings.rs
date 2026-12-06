@@ -388,8 +388,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        label: "AMD Anti-Lag 2.0",
+        about: "Starts each frame's game tick as late as the GPU can take the frame to reduce input latency (integrated with FSR Frame Generation). Press Alt+Shift+L for the AMD latency overlay.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
