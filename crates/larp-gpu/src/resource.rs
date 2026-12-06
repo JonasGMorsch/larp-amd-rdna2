@@ -2108,8 +2108,7 @@ fn shape_of(
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
-#[cfg(feature = "diagnostics")]
+/// (never released), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
@@ -3162,7 +3161,14 @@ pub(crate) fn sweep_placed() {
 }
 
 /// The placed textures asked for with filler words set, as asked
+<<<<<<< HEAD
 /// (address and description): for [`PLACED_TWINS`].
+=======
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
+/// only: the filler is whatever the title's stack held, so the set has an
+/// entry for every value it ever saw there and none ever leaves it, and
+/// only the memory line reads the count.
+>>>>>>> 4778214 (Memory: a line a minute of what the layer keeps; LARP_MEMORY_ORPHANS=1 lets go numbered copies only their table holds (#468))
 #[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
