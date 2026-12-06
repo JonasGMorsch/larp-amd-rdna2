@@ -716,7 +716,11 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: if !uav && static_root_data() {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                } else {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                },
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1287,4 +1291,21 @@ fn root_signature(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
+}
+
+/// `LARP_STATIC_ROOT_DATA=1` (opt-in; port of SpaYco/OceanDrive `4a03cec`):
+/// root CBVs and SRVs are declared `DATA_STATIC_WHILE_SET_AT_EXECUTE`, so the
+/// driver may keep their reads cached; root UAVs and every table stay
+/// `DATA_VOLATILE`. Off by default: the promise breaks if the title's bytes
+/// under a bound root view change while it is set, and the different root
+/// signatures make the driver compile every pipeline again.
+fn static_root_data() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STATIC_ROOT_DATA").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        if on {
+            tracing::info!("root CBVs/SRVs static while set at execute (LARP_STATIC_ROOT_DATA=1)");
+        }
+        on
+    })
 }
