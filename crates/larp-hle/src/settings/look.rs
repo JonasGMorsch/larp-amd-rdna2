@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use larp_game::settings::{Page, When};
+use larp_gpu::overlay::perf::{PerfPosition, PerfStyle};
 
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
@@ -41,6 +42,8 @@ pub(super) struct Place {
 pub(super) enum Item {
     Opt(usize),
     Style,
+    PerfStyle,
+    PerfPosition,
     Console,
     See,
     /// The size of the new look's text.
@@ -51,6 +54,8 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Closes the game (two presses).
+    Quit,
 }
 
 struct Section {
@@ -71,9 +76,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.effects", &["depth_of_field", "vignette", "aim_vignette", "dark_edges"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*restart", "*quit"]),
         ],
     ),
     (
@@ -86,7 +92,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[("look.section.indicators", &["+perf_overlay", "*perf_style", "*perf_position", "+advisor"])],
     ),
     (
         "look.tab.memory",
@@ -149,6 +155,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*style" {
                                 return Some(Item::Style);
                             }
+                            if k == "*perf_style" {
+                                return Some(Item::PerfStyle);
+                            }
+                            if k == "*perf_position" {
+                                return Some(Item::PerfPosition);
+                            }
                             if k == "*see" {
                                 return Some(Item::See);
                             }
@@ -160,6 +172,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -213,6 +228,12 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
+        Item::PerfStyle if !menu::perf_style_fixed() => {
+            Some((PerfStyle::ALL.len(), PerfStyle::ALL.iter().position(|&v| v == menu::perf_style(s)).unwrap_or(0)))
+        }
+        Item::PerfPosition if !menu::perf_position_fixed() => {
+            Some((PerfPosition::ALL.len(), PerfPosition::ALL.iter().position(|&v| v == menu::perf_position(s)).unwrap_or(0)))
+        }
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -238,6 +259,16 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_style(s);
             }
         }
+        Item::PerfStyle => {
+            if let Some(&v) = PerfStyle::ALL.get(to) {
+                menu::set_perf_style(s, v);
+            }
+        }
+        Item::PerfPosition => {
+            if let Some(&v) = PerfPosition::ALL.get(to) {
+                menu::set_perf_position(s, v);
+            }
+        }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
@@ -257,7 +288,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::Restart | Item::Quit => {}
     }
 }
 
@@ -271,6 +302,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let quit_armed = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -333,10 +365,37 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if !quit_armed {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
+                    } else {
+                        menu::quit(s);
+                    }
+                }
+            }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
                     menu::switch_style(s);
                 }
+            }
+            Some(Item::PerfStyle) if menu::perf_style_fixed() => {
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&"LARP_PERF_STYLE"]));
+            }
+            Some(Item::PerfStyle) => {
+                let n = PerfStyle::ALL.len();
+                let now = PerfStyle::ALL.iter().position(|&v| v == menu::perf_style(s)).unwrap_or(0);
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_perf_style(s, PerfStyle::ALL[to]);
+            }
+            Some(Item::PerfPosition) if menu::perf_position_fixed() => {
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&"LARP_PERF_POSITION"]));
+            }
+            Some(Item::PerfPosition) => {
+                let n = PerfPosition::ALL.len();
+                let now = PerfPosition::ALL.iter().position(|&v| v == menu::perf_position(s)).unwrap_or(0);
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_perf_position(s, PerfPosition::ALL[to]);
             }
             Some(Item::Text) => {
                 let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
@@ -506,10 +565,34 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::PerfStyle => Line::Row {
+                    label: t("look.perf_style.label").to_owned(),
+                    value: t(menu::perf_style(s).i18n_key()).to_owned(),
+                    values: PerfStyle::ALL.iter().map(|v| t(v.i18n_key()).to_owned()).collect(),
+                    control: Control::Choice,
+                    dim: menu::perf_style_fixed(),
+                    pending: false,
+                },
+                Item::PerfPosition => Line::Row {
+                    label: t("look.perf_pos.label").to_owned(),
+                    value: t(menu::perf_position(s).i18n_key()).to_owned(),
+                    values: PerfPosition::ALL.iter().map(|v| t(v.i18n_key()).to_owned()).collect(),
+                    control: Control::Choice,
+                    dim: menu::perf_position_fixed(),
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
                     values: vec![t("look.restart.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -612,9 +695,41 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::PerfStyle) => {
+            let cur = menu::perf_style(s);
+            let mut notes = vec![super::file::when_localized(When::Now)];
+            if menu::perf_style_fixed() {
+                notes.push(larp_core::i18n::format("look.start.fixed_by", &[&"LARP_PERF_STYLE"]));
+            }
+            (
+                t("look.perf_style.label").to_owned(),
+                t("look.perf_style.about").to_owned(),
+                PerfStyle::ALL.iter().map(|&v| (t(v.i18n_key()).to_owned(), v == cur)).collect(),
+                notes,
+            )
+        }
+        Some(Item::PerfPosition) => {
+            let cur = menu::perf_position(s);
+            let mut notes = vec![super::file::when_localized(When::Now)];
+            if menu::perf_position_fixed() {
+                notes.push(larp_core::i18n::format("look.start.fixed_by", &[&"LARP_PERF_POSITION"]));
+            }
+            (
+                t("look.perf_pos.label").to_owned(),
+                t("look.perf_pos.about").to_owned(),
+                PerfPosition::ALL.iter().map(|&v| (t(v.i18n_key()).to_owned(), v == cur)).collect(),
+                notes,
+            )
+        }
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
@@ -1624,6 +1739,29 @@ mod tests {
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn every_key_of_the_layout_is_a_picture_option_or_a_row_of_its_own() {
+        use larp_game::settings::{Page, SETTINGS};
+        for (tab, sections) in LAYOUT {
+            // (a title with no text would show its key)
+            assert!(larp_core::i18n::lookup(tab).is_some(), "{tab}");
+            for (section, keys) in *sections {
+                assert!(larp_core::i18n::lookup(section).is_some(), "{tab}: {section}");
+                for key in *keys {
+                    if key.starts_with('*') {
+                        continue;
+                    }
+                    if let Some(start) = key.strip_prefix('+') {
+                        assert!(super::super::extra::start(start).is_some(), "{tab} {section}: {key}");
+                    } else {
+                        let def = SETTINGS.iter().find(|s| s.key == *key);
+                        assert!(def.is_some_and(|s| s.page == Page::Picture), "{tab} {section}: {key}");
+                    }
+                }
+            }
+        }
     }
 
     fn sample(ask_reset: bool) -> View {

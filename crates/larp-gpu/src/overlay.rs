@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+mod perf_darner;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,10 +163,39 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
+/// Shows `panel` in the configured corner/edge position from the next
+/// present on, in place of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows in the configured corner/edge position, from the next present on,
+/// the picture `painter` paints for the output.
+pub(crate) fn show_in_corner_painted(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
+pub(crate) fn place_corner(
+    pos: perf::PerfPosition,
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    inset: u32,
+) -> Option<(u32, u32)> {
+    if w > width || h > height {
+        return None;
+    }
+    let ix = inset.min((width - w) / 2);
+    let iy = inset.min((height - h) / 2);
+    let x = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::BottomLeft => ix,
+        perf::PerfPosition::TopCenter | perf::PerfPosition::BottomCenter => (width - w) / 2,
+        perf::PerfPosition::TopRight | perf::PerfPosition::BottomRight => width - w - ix,
+    };
+    let y = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::TopCenter | perf::PerfPosition::TopRight => iy,
+        perf::PerfPosition::BottomLeft | perf::PerfPosition::BottomCenter | perf::PerfPosition::BottomRight => height - h - iy,
+    };
+    Some((x, y))
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -574,7 +604,13 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let inset = if place == Place::Corner {
+                let pct = ((output.1 * 117) / 1080).clamp(95, 275);
+                (10 * pct + 50) / 100
+            } else {
+                0
+            };
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), inset))
         }
     }
 }
@@ -935,10 +971,12 @@ mod copy {
             }
             for p in copies {
                 let f = p.footprint.Footprint;
-                let (x, y) = match p.place {
-                    Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-                    Place::Corner => (p.inset, p.inset),
-                    Place::Top => ((width - f.Width) / 2, p.inset),
+                let Some((x, y)) = (match p.place {
+                    Place::Middle => Some(((width - f.Width) / 2, (height - f.Height) / 2)),
+                    Place::Corner => super::place_corner(super::perf::position(), (f.Width, f.Height), (width, height), p.inset),
+                    Place::Top => Some(((width - f.Width) / 2, p.inset.min(height - f.Height))),
+                }) else {
+                    continue;
                 };
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     // SAFETY: a borrowed pointer the location never releases.
@@ -968,7 +1006,13 @@ mod copy {
             }
             for p in blends {
                 let f = p.footprint.Footprint;
-                let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+                let Some(at) = (match p.place {
+                    Place::Middle => Some(((width - f.Width) / 2, (height - f.Height) / 2)),
+                    Place::Corner => super::place_corner(super::perf::position(), (f.Width, f.Height), (width, height), p.inset),
+                    Place::Top => Some(((width - f.Width) / 2, p.inset.min(height - f.Height))),
+                }) else {
+                    continue;
+                };
                 if super::blend::draw(host, list, back, format, (width, height), &p.buffer, f.RowPitch, at, (f.Width, f.Height)) {
                     buffers.push(p.buffer.clone());
                 }
@@ -1028,7 +1072,7 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
             } else {
                 d.blend = false;
