@@ -30,8 +30,7 @@ pub enum Target {
     /// The render size while an upscaler of ours answers the title's, as
     /// a part of the output size (`apps/larp` `fsr_render_size`).
     UpscalerScale,
-    /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
-    /// 2 on with boost.
+    /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on.
     Reflex,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
@@ -391,7 +390,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "AMD Anti-Lag 2.0",
         about: "Starts each frame's game tick as late as the GPU can take the frame to reduce input latency (integrated with FSR Frame Generation). Press Alt+Shift+L for the AMD latency overlay.",
         target: Target::Reflex,
-        choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
+        choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
     },
