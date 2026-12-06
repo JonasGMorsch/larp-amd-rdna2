@@ -9716,8 +9716,12 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if list.skippable() {
+            } else if late && !own && list.skippable() {
                 // ReVictory: nothing in it for the card (`HostList::skippable`).
+                // Only the title's lists (`execute_late`): the layer's own
+                // (the present's copy with the overlay, `execute`/`execute_own`)
+                // record straight into the list, which `untouched` does not
+                // see, and leaving them out showed a black screen.
                 crate::allocators::skipped_empty();
             } else {
                 #[cfg(feature = "diagnostics")]
