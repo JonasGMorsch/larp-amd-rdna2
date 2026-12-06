@@ -420,11 +420,7 @@ struct Job {
 unsafe impl Send for Job {}
 
 fn default_worker_count(parallelism: usize) -> usize {
-    if parallelism >= 6 {
-        (parallelism - 2).max(2)
-    } else {
-        parallelism
-    }
+    (parallelism / 2).clamp(2, 6).min(parallelism.max(1))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -503,6 +499,15 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    // SAFETY: GetCurrentThread returns a pseudo-handle valid for this thread; lowering
+    // DirectStorage decompression worker priority reduces title/render thread preemption.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -954,7 +959,13 @@ fn with_scratch<T>(
         if buf.len() < len {
             buf.resize(len, 0);
         }
-        f(&mut buf[..len])
+        let out = f(&mut buf[..len]);
+        const MAX_RETAINED_SCRATCH: usize = 4 * 1024 * 1024;
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        out
     })
 }
 
@@ -1381,11 +1392,12 @@ mod queue_tests {
     #[test]
     fn default_worker_count_reserves_cores_at_six_or_more() {
         assert_eq!(default_worker_count(1), 1);
-        assert_eq!(default_worker_count(4), 4);
-        assert_eq!(default_worker_count(5), 5);
-        assert_eq!(default_worker_count(6), 4);
-        assert_eq!(default_worker_count(8), 6);
-        assert_eq!(default_worker_count(16), 14);
+        assert_eq!(default_worker_count(4), 2);
+        assert_eq!(default_worker_count(5), 2);
+        assert_eq!(default_worker_count(6), 3);
+        assert_eq!(default_worker_count(8), 4);
+        assert_eq!(default_worker_count(16), 6);
+        assert_eq!(default_worker_count(32), 6);
     }
 
     #[test]

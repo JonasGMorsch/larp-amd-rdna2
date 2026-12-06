@@ -219,11 +219,17 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let mut made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if made.is_err() {
+        let mut fallback = desc;
+        fallback.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        heap = None;
+        made = unsafe { device.CreateHeap(&fallback, &mut heap) };
+    }
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -283,12 +289,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let is_card = kind == Kind::Card as usize || kind == Kind::CardTiles as usize;
-        let drop_spare = is_card
-            && (crate::cardmem::tight_vram()
-                || crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (drop_spare || other_empty()) {
+        let keep_one_spare = kind == Kind::Upload as usize && !other_empty();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && !keep_one_spare {
             pool.heaps[heap].take()
         } else {
             None

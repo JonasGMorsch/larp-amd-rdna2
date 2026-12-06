@@ -640,16 +640,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since the first [`now_ms`] call (falls back to [`now_ms`]
+/// before [`tick`] first moves [`COARSE_MS`]).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -747,7 +753,17 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::memory::sweep_idle();
+    crate::poolheap::reclaim_stale();
+    crate::rt::prune_live();
+    crate::pieces::sweep_idle();
+    crate::resource::sweep_placed();
+    trim_spare();
     crate::shadow::let_go_idle();
+    crate::shadow::trim_snapshot_pool();
+    crate::shadow::trim_staging();
+    crate::heapfeed::trim_idle();
+    trim_card_work(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1107,6 +1123,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    crate::rt::prune_live();
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -2839,7 +2856,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST: u64 = 32 << 20;
+/// The most bytes of chunks retained across periodic sweeps when VRAM is under target.
+const SPARE_SWEEP_MOST: u64 = 8 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -2968,6 +2987,30 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Drops excess idle scratch chunks from [`SPARE`] during periodic sweeps,
+/// keeping up to [`SPARE_SWEEP_MOST`] (or 0 when card VRAM exceeds target).
+fn trim_spare() {
+    let target = if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        0
+    } else {
+        SPARE_SWEEP_MOST
+    };
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > target && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            freed.push(chunk);
+        }
+    }
+    drop(freed);
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2988,6 +3031,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last timestamp (ms) when `fetched` was allocated or used.
+    fetched_used_ms: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -3028,6 +3073,25 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+/// Drops `work.fetched` if it has been idle for several seconds, freeing the
+/// readback staging allocation between bursts.
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_some() && now.saturating_sub(work.fetched_used_ms) >= idle_ms {
+            work.fetched.take()
+        } else {
+            None
+        }
+    };
+    drop(dropped);
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -7454,6 +7518,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
@@ -8596,6 +8661,7 @@ impl Host {
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
             }
+            work.fetched_used_ms = coarse_ms();
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };

@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -560,6 +560,37 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Maximum queued pipeline blob bytes awaiting background disk write.
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// Byte-bounded backpressure gate for the background blob writer queue.
+struct QueueBudget {
+    limit: usize,
+    used: Mutex<usize>,
+    wake: Condvar,
+}
+
+impl QueueBudget {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: Mutex::new(0), wake: Condvar::new() }
+    }
+
+    fn acquire(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && used.saturating_add(bytes) > self.limit {
+            used = self.wake.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used = used.saturating_add(bytes);
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(bytes);
+        self.wake.notify_all();
+    }
+}
+
+static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
@@ -571,61 +602,77 @@ enum Job {
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    QUEUED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    if writer().is_none() {
+        return;
+    }
+    let bytes = blob.len();
+    WRITER_BUDGET.acquire(bytes);
+    let sent = {
+        QUEUED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_owned(), blob.clone());
+        COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        send(Job::Entry { name: name.to_owned(), blob, replace })
+    };
+    if !sent {
+        forget(name, bytes);
     }
 }
 
 /// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
+fn forget(name: &str, bytes: usize) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         queued.remove(name);
+        if queued.is_empty() && queued.capacity() > 1024 {
+            queued.shrink_to(256);
+        }
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    WRITER_BUDGET.release(bytes);
+}
+
+fn writer() -> Option<&'static Mutex<Sender<Job>>> {
+    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                for job in jobs {
+                    match job {
+                        Job::Entry { name, blob, replace } => {
+                            let bytes = blob.len();
+                            write(&name, &blob, replace);
+                            forget(&name, bytes);
+                        }
+                        Job::Created => {
+                            save_created();
+                            say("a save of the list");
+                        }
+                    }
+                }
+            });
+            match spawned {
+                Ok(_) => Some(Mutex::new(sender)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
-                        forget(&name);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer().is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
