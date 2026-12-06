@@ -43,7 +43,11 @@ New-Item -ItemType Directory -Force (Join-Path $larp 'bin\shader-replace') | Out
 
 Copy-Item -Recurse -Force (Join-Path $root 'package\*') $larp
 Copy-Item -Force $exe (Join-Path $larp 'bin\larp.exe')
-Copy-Item -Force (Join-Path $replace '*') (Join-Path $larp 'bin\shader-replace')
+Copy-Item -Recurse -Force (Join-Path $replace '*') (Join-Path $larp 'bin\shader-replace')
+$wideDir = Join-Path $larp 'bin\shader-replace\heap-2097152'
+if (-not (Test-Path $wideDir) -or -not (Get-ChildItem $wideDir -Filter '*.dxil' -File)) {
+    throw "missing wide-heap replacement shaders in $wideDir"
+}
 New-Item -ItemType Directory -Force (Join-Path $larp 'bin\D3D12') | Out-Null
 foreach ($item in $vendorItems) {
     $parent = Split-Path -Parent $item
@@ -53,8 +57,11 @@ foreach ($item in $vendorItems) {
 Copy-Item -Force (Join-Path $root 'LICENSE') (Join-Path $larp 'LICENSE.txt')
 
 # Only what the build made: never a shader translated from the title's own.
-$foreign = Get-ChildItem (Join-Path $larp 'bin\shader-replace') -File |
-    Where-Object { -not (Test-Path (Join-Path $replace $_.Name)) }
+$destReplace = Join-Path $larp 'bin\shader-replace'
+$foreign = Get-ChildItem $destReplace -Recurse -File | Where-Object {
+    $rel = $_.FullName.Substring($destReplace.Length + 1)
+    (-not (Test-Path (Join-Path $replace $rel))) -or ($_.Name -like '3e28ebd6128bd351*')
+}
 if ($foreign) { throw "not made by the build: $($foreign.Name -join ', ')" }
 foreach ($bad in 'cache', 'data', 'logs', 'game-dir.txt', 'controls.ini', 'bin\dlss', 'bin\D3D12\D3D12SDKLayers.dll') {
     if (Test-Path (Join-Path $larp $bad)) { throw "$bad must not be packaged" }

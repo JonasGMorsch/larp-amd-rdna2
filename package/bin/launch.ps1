@@ -49,15 +49,19 @@ $env:LARP_FSR_AUTO_EXPOSURE = '0'
 $env:LARP_FSR_FG_VERSION = '3.1'
 $env:LARP_FSR_PROXY = '1'
 $env:LARP_FSR_FG_ASYNC = '1'
-$env:LARP_HEAP_MB = '64'
+$env:LARP_HEAP_MB = '32'
+$env:LARP_TEX_BLOCK_MB = '16'
 $env:LARP_COMPUTE_NONUNIFORM = '0'
 $env:LARP_SUBRENDER_WORKERS = '6'
 $env:LARP_PIPELINE_WAIT_MS = '8'
 $env:LARP_KEEP_USED = '1'
-$env:LARP_KEEP_USED_MAX = '6144'
+$env:LARP_KEEP_USED_MAX = '4096'
 $env:LARP_DSTORAGE_STAGING_MB = '64'
 # Pooled host copies on AMD; slabs shrink to 16 MiB on 8 GB cards:
 $env:LARP_COPY_SLAB = '1'
+# Optional: uncomment to fall back to the 1M view heap or log VRAM allocations:
+# $env:LARP_VIEW_HEAP = '1m'
+# $env:LARP_MEM_LOG = '1'
 # RAGE 9 GPU shadow trim & PostFX (byte-checked opt-in):
 $env:LARP_SHADOW_CASCADES = '3'
 # LARP_VIGNETTE left unset so F10 controls the vignette (uncomment to force it off):

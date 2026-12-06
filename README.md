@@ -37,6 +37,9 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
   the global (`ACCESS_COMMON`) barrier path, which the debug layer rejected.
 - **`LARP_COPY_SLAB` on 8 GB cards** — copy slabs shrink from 64 to 16 MiB when VRAM is tight, check
   the card-memory budget before growing, and empty slabs are given back.
+- **8 GB VRAM texture-pool spare cap** — caps empty texture-pool spare blocks to 1 under target and
+  0 over target on ≤ 8 GB cards so PR `#595` and PR `#1017`'s five size-segregated pools do not pin
+  excess free heap VRAM.
 
 ### Ported from open pull requests and other forks
 | Source | Author | What |
@@ -68,6 +71,24 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 | [gamingwithhomie/larp#645](https://github.com/gamingwithhomie/larp/pull/645) | ZerefDragnee1l | GPU: scoped UAV barriers, waitable pacing, FXC/DXC flags |
 | [gamingwithhomie/larp#654](https://github.com/gamingwithhomie/larp/pull/654) | beamdotdev | Sound threads in Windows' Pro Audio class |
 | [gamingwithhomie/larp#655](https://github.com/gamingwithhomie/larp/pull/655) | RussianSanta12 | Device made on the high-performance GPU |
+| [gamingwithhomie/larp#665](https://github.com/gamingwithhomie/larp/pull/665) | snakeed | Sampler record in a view heap becomes a null view |
+| [gamingwithhomie/larp#667](https://github.com/gamingwithhomie/larp/pull/667) | snakeed | Lock-free DirectStorage enqueue, kept read buffers, `LARP_DSTORAGE_IO` |
+| [gamingwithhomie/larp#668](https://github.com/gamingwithhomie/larp/pull/668) | snakeed | 2M view heap (`heap-2097152`) and integer view marks (`LARP_VIEW_HEAP=1m` fallback) |
+| [gamingwithhomie/larp#669](https://github.com/gamingwithhomie/larp/pull/669) | snakeed | Survive driver compiler crashes on pipeline worker threads |
+| [gamingwithhomie/larp#676](https://github.com/gamingwithhomie/larp/pull/676) | ajcorrea | `LARP_RT=off\|hardware` switch (note: `off` hangs RX 6650 XT with `0x887A0006`) |
+| [gamingwithhomie/larp#687](https://github.com/gamingwithhomie/larp/pull/687) | MoonYueya | Coalesce concurrent shader cache misses |
+| [gamingwithhomie/larp#709](https://github.com/gamingwithhomie/larp/pull/709) | deebsy | Fix range allocator slot-ensure race (long-session freeze, `-1` link crash) |
+| [gamingwithhomie/larp#710](https://github.com/gamingwithhomie/larp/pull/710) | XG2020 | Fix conflicting writes to shadow tile flags |
+| [gamingwithhomie/larp#713](https://github.com/gamingwithhomie/larp/pull/713) | LightzzN0C0DE | AMD: reserve headroom under 4 GiB so large `DxcCache` does not block boot |
+| [gamingwithhomie/larp#825](https://github.com/gamingwithhomie/larp/pull/825) | mikakod | Clear unread padding on placed views (fixes long-session leak / audio stutter) |
+| [gamingwithhomie/larp#995](https://github.com/gamingwithhomie/larp/pull/995) | Logan1h | Gate `rt_counts` atomics (`LARP_RT_COUNTS`) & skip procedural primitives in RT shaders |
+| [gamingwithhomie/larp#996](https://github.com/gamingwithhomie/larp/pull/996) | ambrosia-works | Process/thread priorities: title idle ahead of idle CPUs, pipeline workers behind |
+| [gamingwithhomie/larp#997](https://github.com/gamingwithhomie/larp/pull/997) | ambrosia-works | 3D volume format views keep alias copy by default (`LARP_CAST_VOLUMES=1` opt-in) |
+| [gamingwithhomie/larp#1010](https://github.com/gamingwithhomie/larp/pull/1010) | Geckomacabre | Save Photo Mode photos as PNG (`XAppCaptureTakeScreenshot`) |
+| [gamingwithhomie/larp#1014](https://github.com/gamingwithhomie/larp/pull/1014) | SteamEngineAmur | Adaptive gate watch, lock-free `WAITING` fast path, `VecDeque` drain in `queue` |
+| [gamingwithhomie/larp#1017](https://github.com/gamingwithhomie/larp/pull/1017) | Doffi4 | Adaptive 8 GB D3D12MA 5-pool sizing (`LARP_TEX_BLOCK_MB`), alias residency HIGH, `LARP_MEM_LOG` |
+| [gamingwithhomie/larp#1025](https://github.com/gamingwithhomie/larp/pull/1025) | SteamEngineAmur | Eliminate `O(|H|×|F|)` `Held::retain` and hot-path `Vec`/`Arc` allocs in `finals` |
+| [gamingwithhomie/larp#1033](https://github.com/gamingwithhomie/larp/pull/1033) | owsware | Fix scalar `R32_UINT` UAV typing in `CS_ShadowTileClassify` |
 | [lobomfz/VIctory-xmem#661](https://github.com/lobomfz/VIctory-xmem/pull/661) | tevanc14 | Shared XMA2 scale factor tables |
 | [iceboerg00/larp-amd#18](https://github.com/iceboerg00/larp-amd/pull/18) | 9070XT-enjoyer | FidelityFX swap chain pacing (`LARP_FSR_PROXY`) |
 | [iceboerg00/larp-amd#61](https://github.com/iceboerg00/larp-amd/pull/61) | hsiebsudbdu | Unify pixel-shader discard exits |
@@ -80,9 +101,15 @@ The commit that brought each change in names the pull request it came from. Upst
 is kept in the git history.
 
 ### Measured on the RX 6650 XT (Series S, 1080p FSR Quality + FG 2×)
-Measured on 1.0, before the 1.1 ports; all changes together, not isolated per change: 1% low 112 ms, 0.1% low 388 ms, longest frame
-434 ms (up to 6,519 ms before); free heap space 1.1 GB → 662 MB; FSR frame generation on async
-compute: 28.5–31 fps base vs 19.8–21.4 fps without it, in the open world.
+- **1.2 (all changes together, `LARP_HEAP_MB=32`, `LARP_TEX_BLOCK_MB=16`, `LARP_KEEP_USED_MAX=4096`):**
+  `29.2–31.1 fps` (`32.1–34.2 ms`) at ~7.5k draws, `28.0 fps` (`35.7 ms`) at ~9.8k draws (+1.6 to
+  +2.3 fps base over 1.1 in the same scenes); longest frame `39.7–43.0 ms`; free heap space dropped
+  from `685 MB` to `368 MB` (`276 MB` outdoors) and shared memory from `0.7 GB` to `0.5 GB`.
+  Note: `LARP_RT=off` (`#676`) triggers `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) shortly after
+  entering the world on RX 6650 XT — leave host ray tracing enabled on RDNA 2.
+- **1.0 baseline (before the 1.1 and 1.2 ports):** 1% low 112 ms, 0.1% low 388 ms, longest frame
+  434 ms (up to 6,519 ms before); free heap space 1.1 GB → 662 MB; FSR frame generation on async
+  compute: 28.5–31 fps base vs 19.8–21.4 fps without it, in the open world.
 
 ---
 
@@ -107,7 +134,7 @@ the Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
 cargo build --release -p larp
-# copy target\release\larp.exe and target\shader-replace\* into Larp\bin\ and Larp\bin\shader-replace\
+# copy target\release\larp.exe into Larp\bin\ and target\shader-replace\* recursively (including heap-2097152\) into Larp\bin\shader-replace\
 ```
 
 ## Upstream documentation
