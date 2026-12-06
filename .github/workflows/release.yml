@@ -1,0 +1,44 @@
+# Pushing a tag v* builds larp.exe on GitHub's Windows runner, puts together the ready-to-run
+# Larp\ folder with tools\make-release.ps1 and publishes it as a release with its SHA-256.
+#
+# The third-party files (bin\dlss, bin\fsr, bin\D3D12, the VC++ runtime) are not in the
+# repository: they come from vendor-libs.zip, an asset of the release tagged "vendor" (uploaded
+# once by hand; its top level holds dlss\, fsr\, D3D12\ and the three DLLs).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Third-party libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download vendor --pattern vendor-libs.zip --dir vendor-dl
+          Expand-Archive vendor-dl\vendor-libs.zip -DestinationPath vendor
+
+      - name: Build and package
+        run: .\tools\make-release.ps1 -Version '${{ github.ref_name }}' -Vendor vendor -Repo '${{ github.repository }}'
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = Join-Path 'release-notes' '${{ github.ref_name }}.md'
+          $ghArgs = @('${{ github.ref_name }}', "out\larp-rdna2-${{ github.ref_name }}.zip", "out\larp-rdna2-${{ github.ref_name }}.zip.sha256", '--title', '${{ github.ref_name }}')
+          if (Test-Path $notes) { $ghArgs += @('--notes-file', $notes) } else { $ghArgs += '--generate-notes' }
+          gh release create @ghArgs
