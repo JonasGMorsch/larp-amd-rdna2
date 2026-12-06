@@ -493,11 +493,19 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
+        }
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        if after == ACCESS_COMMON {
+            // `AccessAfter = COMMON` on a global barrier is rejected by D3D12
+            // (id 1331: "would require a layout transition") whenever
+            // `AccessBefore` carries a texture access bit outside `LAYOUT_COMMON`
+            // (`LAYOUTS[0]`), such as `DEPTH_STENCIL_WRITE` or `RENDER_TARGET`.
+            let textures = before & LAYOUTS.iter().fold(0, |all, l| all | l);
+            return textures & !LAYOUTS[0] == 0;
         }
         let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
@@ -1850,5 +1858,38 @@ mod tests {
         assert_eq!(r.kept.len(), 2);
         assert_eq!(r.kept[1].sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(r.kept[1].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+    }
+
+    #[test]
+    fn global_takes_rejects_non_common_texture_access_to_common() {
+        let dsw_to_common = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+        };
+        assert!(!dsw_to_common.global_takes());
+
+        let rt_to_common = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [0x8, ACCESS_COMMON], // RENDER_TARGET
+        };
+        assert!(!rt_to_common.global_takes());
+
+        let uav_to_common = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        assert!(uav_to_common.global_takes());
+
+        assert!(FULL.global_takes());
+        assert!(!Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_SOURCE] }.global_takes());
+
+        // End-to-end: one-sided DEPTH_STENCIL_WRITE -> SYNC_NONE is widened by
+        // `host_access` to `[ACCESS_COMMON, ACCESS_COMMON]` instead of hitting D3D12 id 1331.
+        let mut r = Read::default();
+        r.take(Global { sync: [SYNC_DEPTH_STENCIL, SYNC_NONE], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS] });
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
     }
 }
