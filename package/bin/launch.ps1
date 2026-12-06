@@ -56,9 +56,12 @@ $env:LARP_PIPELINE_WAIT_MS = '8'
 $env:LARP_KEEP_USED = '1'
 $env:LARP_KEEP_USED_MAX = '6144'
 $env:LARP_DSTORAGE_STAGING_MB = '64'
+# Pooled host copies on AMD; slabs shrink to 16 MiB on 8 GB cards:
+$env:LARP_COPY_SLAB = '1'
 # RAGE 9 GPU shadow trim & PostFX (byte-checked opt-in):
 $env:LARP_SHADOW_CASCADES = '3'
-$env:LARP_VIGNETTE = '0'
+# LARP_VIGNETTE left unset so F10 controls the vignette (uncomment to force it off):
+# $env:LARP_VIGNETTE = '0'
 # Optional: uncomment if you see horizontal screen tearing (e.g. non-FreeSync or above monitor Hz):
 # $env:LARP_VSYNC = '1'
 # Optional extra trims if you want even more GPU headroom:
@@ -67,7 +70,8 @@ $env:LARP_VIGNETTE = '0'
 # $env:LARP_LOW_VOLUMETRIC = '1'
 if ($Preload) { $env:LARP_PRELOAD = '1' }
 $env:LARP_DS_TRIGGERS = '1'
-$env:LARP_PROMPTS = 'auto'
+# LARP_PROMPTS left unset so F10 controls the button icons (auto by default):
+# $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
 # Optional: uncomment for HDR10 output:
 # $env:LARP_HDR = '1'

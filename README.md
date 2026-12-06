@@ -33,6 +33,10 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
   ([larp-amd#13](https://github.com/iceboerg00/larp-amd/issues/13)).
 - **`LARP_WORLD_DIST_SCALE` fix** — the RAGE 9 world-LOD patch multiplied LOD1/LOD2 by zero
   (packed multiply on a scalar input); fixed with a broadcast and a pre-scaled table.
+- **D3D12 error 1331 on texture barriers** — a texture's non-`COMMON` access is no longer handed to
+  the global (`ACCESS_COMMON`) barrier path, which the debug layer rejected.
+- **`LARP_COPY_SLAB` on 8 GB cards** — copy slabs shrink from 64 to 16 MiB when VRAM is tight, check
+  the card-memory budget before growing, and empty slabs are given back.
 
 ### Ported from open pull requests and other forks
 | Source | Author | What |
@@ -44,8 +48,26 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 | [gamingwithhomie/larp#435](https://github.com/gamingwithhomie/larp/pull/435) | nikitronick-crypto | `LARP_KEEP_USED` pipelines across runs |
 | [gamingwithhomie/larp#515](https://github.com/gamingwithhomie/larp/pull/515) | HolyRoses | XMA decoding without mixer stalls |
 | [gamingwithhomie/larp#526](https://github.com/gamingwithhomie/larp/pull/526) | ZerefDragnee1l | DirectStorage HoL, `xmem` reuse, less contention |
+| [gamingwithhomie/larp#457](https://github.com/gamingwithhomie/larp/pull/457) | ZerefDragnee1l | `cbufferLoadLegacy` row clamp, `WaveSize(64)` on AMD, water LDS sync |
 | [gamingwithhomie/larp#595](https://github.com/gamingwithhomie/larp/pull/595) | brunofgmag | Empty texture heaps stay mapped |
 | [gamingwithhomie/larp#597](https://github.com/gamingwithhomie/larp/issues/597) (issue) | murraydylan77-commits | `v_interp_p2_f16` fix (blocky smoke/fire/blood) |
+| [gamingwithhomie/larp#591](https://github.com/gamingwithhomie/larp/pull/591) | rlenci99 | F10 screen effects: depth of field, vignette, dark edges (from Darner) |
+| [gamingwithhomie/larp#604](https://github.com/gamingwithhomie/larp/pull/604) | Luislariosss | Pooled host copies on AMD (`LARP_COPY_SLAB`) |
+| [gamingwithhomie/larp#608](https://github.com/gamingwithhomie/larp/pull/608) | professional-pussy-eater | Less CPU in command recording and submission |
+| [gamingwithhomie/larp#613](https://github.com/gamingwithhomie/larp/pull/613) | muhammed-aksoy | Pause menu: Exit Game |
+| [gamingwithhomie/larp#614](https://github.com/gamingwithhomie/larp/pull/614) | H-Bole | Darner-style F9 performance panel, 6 positions |
+| [gamingwithhomie/larp#615](https://github.com/gamingwithhomie/larp/pull/615) | professional-pussy-eater | Fewer tile-unmap stalls and upscaler reset hitches |
+| [gamingwithhomie/larp#623](https://github.com/gamingwithhomie/larp/pull/623) | professional-pussy-eater | Faster RT BVH builds, compaction and lookups |
+| [gamingwithhomie/larp#627](https://github.com/gamingwithhomie/larp/pull/627) | KelboLive | F10 close-game action, classic display mode |
+| [gamingwithhomie/larp#637](https://github.com/gamingwithhomie/larp/pull/637) | ZerefDragnee1l | Black squares on water, local-light NaNs |
+| [gamingwithhomie/larp#638](https://github.com/gamingwithhomie/larp/pull/638) | ZerefDragnee1l | Purple tints, HDR NaNs, CubeArray, d16, 3D mip tail |
+| [gamingwithhomie/larp#639](https://github.com/gamingwithhomie/larp/pull/639) | ZerefDragnee1l | Stability: TDR hangs, use-after-free, out-of-bounds hazards |
+| [gamingwithhomie/larp#641](https://github.com/gamingwithhomie/larp/pull/641) | ZerefDragnee1l | VRAM: idle sweeps, mip store cap, RT/placed leaks |
+| [gamingwithhomie/larp#642](https://github.com/gamingwithhomie/larp/pull/642) | ZerefDragnee1l | RAM: capped idle caches, blob leaks |
+| [gamingwithhomie/larp#644](https://github.com/gamingwithhomie/larp/pull/644) | ZerefDragnee1l | CPU: x86-64-v3 + fat LTO, fewer lock/COM hotspots |
+| [gamingwithhomie/larp#645](https://github.com/gamingwithhomie/larp/pull/645) | ZerefDragnee1l | GPU: scoped UAV barriers, waitable pacing, FXC/DXC flags |
+| [gamingwithhomie/larp#654](https://github.com/gamingwithhomie/larp/pull/654) | beamdotdev | Sound threads in Windows' Pro Audio class |
+| [gamingwithhomie/larp#655](https://github.com/gamingwithhomie/larp/pull/655) | RussianSanta12 | Device made on the high-performance GPU |
 | [lobomfz/VIctory-xmem#661](https://github.com/lobomfz/VIctory-xmem/pull/661) | tevanc14 | Shared XMA2 scale factor tables |
 | [iceboerg00/larp-amd#18](https://github.com/iceboerg00/larp-amd/pull/18) | 9070XT-enjoyer | FidelityFX swap chain pacing (`LARP_FSR_PROXY`) |
 | [iceboerg00/larp-amd#61](https://github.com/iceboerg00/larp-amd/pull/61) | hsiebsudbdu | Unify pixel-shader discard exits |
@@ -58,7 +80,7 @@ The commit that brought each change in names the pull request it came from. Upst
 is kept in the git history.
 
 ### Measured on the RX 6650 XT (Series S, 1080p FSR Quality + FG 2×)
-All of the above together, not isolated per change: 1% low 112 ms, 0.1% low 388 ms, longest frame
+Measured on 1.0, before the 1.1 ports; all changes together, not isolated per change: 1% low 112 ms, 0.1% low 388 ms, longest frame
 434 ms (up to 6,519 ms before); free heap space 1.1 GB → 662 MB; FSR frame generation on async
 compute: 28.5–31 fps base vs 19.8–21.4 fps without it, in the open world.
 
@@ -66,6 +88,7 @@ compute: 28.5–31 fps base vs 19.8–21.4 fps without it, in the open world.
 
 ## Quick start
 
+0. Needs a CPU with AVX2 (x86-64-v3: Intel Haswell / AMD Zen or newer).
 1. Download the release zip and extract it. It is a complete `Larp\` folder.
 2. Run `configure.cmd` once and select your own unpacked game folder.
 3. Laptops / CPUs with integrated graphics: Windows Settings → System → Display → Graphics →

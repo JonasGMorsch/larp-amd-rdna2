@@ -10,6 +10,8 @@ Built for AMD Radeon RX 6000 (RDNA 2) with 8 GB of VRAM. Tested on an
 RX 6650 XT, Series S profile, 1080p FSR Quality + FSR frame generation 2x.
 Other cards: best effort.
 
+Needs a CPU with AVX2 (x86-64-v3: Intel Haswell / AMD Zen or newer).
+
 HOW TO RUN (Windows)
 --------------------
 1. Extract this ZIP anywhere. You get a "Larp" folder.
