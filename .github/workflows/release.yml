@@ -1,4 +1,4 @@
-# Pushing a tag v* builds larp.exe on GitHub's Windows runner, puts together the ready-to-run
+# Pushing a tag v<number> (v1.0.1, ...) builds larp.exe on GitHub's Windows runner, puts together the ready-to-run
 # Larp\ folder with tools\make-release.ps1 and publishes it as a release with its SHA-256.
 #
 # The third-party files (bin\dlss, bin\fsr, bin\D3D12, the VC++ runtime, SDL3.dll) are not in
@@ -9,7 +9,7 @@ name: release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
 
 permissions:
   contents: write
