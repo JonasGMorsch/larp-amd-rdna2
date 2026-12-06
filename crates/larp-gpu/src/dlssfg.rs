@@ -85,7 +85,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -808,9 +809,14 @@ struct Pictures {
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     /// Ring of HUD-less snapshots kept in `NON_PIXEL_SHADER_RESOURCE` across
     /// `IDXGISwapChain::Present()` for AMD's FidelityFX swap-chain proxy
-    /// (`LARP_FSR_PROXY=1`), so the proxy never reads a texture transitioned
-    /// back to `COPY_DEST` or overwritten by the next frame.
+    /// (`LARP_FSR_PROXY=1`), used when native UI composition is unavailable
+    /// (e.g. single-plane Series X mode).
     proxy_hudless: Vec<ID3D12Resource>,
+    /// Premultiplied-alpha UI target kept in `PIXEL_SHADER_RESOURCE` across
+    /// `IDXGISwapChain::Present()` for FidelityFX `RegisterUiResourceDX12`
+    /// native UI composition (Series S `planes_over > 0`): prevents cutscene
+    /// letterbox bar leaks and HUD ghosting on both real and generated frames.
+    proxy_ui: Option<ID3D12Resource>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -945,6 +951,9 @@ struct Presenting {
     proxy_hudless_slot: usize,
     /// True while AMD's FidelityFX swap-chain proxy (`LARP_FSR_PROXY=1`) drives generation.
     proxy_active: bool,
+    /// True while FidelityFX native UI composition (`RegisterUiResourceDX12`)
+    /// composites `pictures.proxy_ui` onto both real and generated frames.
+    proxy_ui_active: bool,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -984,6 +993,7 @@ impl Presenting {
             anchor: None,
             proxy_hudless_slot: 0,
             proxy_active: false,
+            proxy_ui_active: false,
         })
     }
 
@@ -1069,6 +1079,7 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        let separate_ui = self.proxy_ui_active && pictures.proxy_ui.is_some();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1088,20 +1099,53 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || (!separate_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !separate_ui {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
                 }
-                if crate::overlay::shown() {
+                if !separate_ui && crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                if let Some(ui) = pictures.proxy_ui.as_ref().filter(|_| separate_ui) {
+                    list.ResourceBarrier(&[transition(
+                        ui,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    let rtv = host.rtv(0, Some(ui), None);
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for (plane, viewed) in &pictures.over {
+                        crate::planes::record(host, list, ui, size, format, plane, *viewed, true);
+                    }
+                    if crate::overlay::shown() {
+                        list.ResourceBarrier(&[transition(
+                            ui,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        panel = crate::overlay::record(host, list, ui, format, size[0], size[1]);
+                        list.ResourceBarrier(&[transition(
+                            ui,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    } else {
+                        list.ResourceBarrier(&[transition(
+                            ui,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                }
             }
         });
         if let Some(panel) = panel {
@@ -1156,7 +1200,15 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over], want_proxy_hudless: bool) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        want_proxy_hudless: bool,
+        want_proxy_ui: bool,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         let need_ring = if want_proxy_hudless { 3 } else { 0 };
@@ -1166,6 +1218,7 @@ impl Presenting {
                     && p.generated.len() == count
                     && p.over_for == over_for
                     && p.proxy_hudless.len() >= need_ring
+                    && (!want_proxy_ui || p.proxy_ui.is_some())
             })
         {
             return Some(p.clone());
@@ -1188,6 +1241,13 @@ impl Presenting {
         let proxy_hudless = (0..need_ring)
             .map(|_| texture(&hudless_desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
             .collect::<Option<Vec<_>>>()?;
+        let proxy_ui = if want_proxy_ui {
+            let mut ui_desc = desc;
+            ui_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            texture(&ui_desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        } else {
+            None
+        };
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1199,7 +1259,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, proxy_hudless, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, proxy_hudless, proxy_ui, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1615,12 +1675,26 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
+    let proxy_ui_wanted = use_proxy
+        && !over.is_empty()
+        && std::env::var_os("LARP_FSR_UI_COMP").is_none_or(|v| v != "0");
     let proxy_hudless_enabled = use_proxy && crate::hudless::wanted();
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over, proxy_hudless_enabled) else {
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, proxy_hudless_enabled, proxy_ui_wanted) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let proxy_hudless_slot = if !pictures.proxy_hudless.is_empty() {
+    let proxy_ui_registered = if proxy_ui_wanted {
+        pictures
+            .proxy_ui
+            .as_ref()
+            .is_some_and(|ui| proxy.as_deref_mut().is_some_and(|pr| pr.register_ui(Some(ui))))
+    } else {
+        if let Some(pr) = proxy.as_deref_mut() {
+            pr.register_ui(None);
+        }
+        false
+    };
+    let proxy_hudless_slot = if !proxy_ui_registered && !pictures.proxy_hudless.is_empty() {
         let s = p.proxy_hudless_slot % pictures.proxy_hudless.len();
         p.proxy_hudless_slot = p.proxy_hudless_slot.wrapping_add(1);
         Some(s)
@@ -1665,8 +1739,8 @@ pub(crate) fn present(
             // excludes the UI and overlay from interpolation instead of
             // ghosting them.
             let mut proxy_hudless_tex: Option<&ID3D12Resource> = None;
-            let mut proxy_hudless_src = "none";
-            if use_proxy && proxy_hudless_enabled {
+            let mut proxy_hudless_src = if proxy_ui_registered { "native_ui_composition" } else { "none" };
+            if use_proxy && !proxy_ui_registered && proxy_hudless_enabled {
                 if let Some(slot) = proxy_hudless_slot {
                     let dst = &pictures.proxy_hudless[slot];
                     if !over.is_empty() {
@@ -1920,6 +1994,7 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         p.proxy_active = false;
+        p.proxy_ui_active = false;
         p.show(host, Shown::Kept);
         return true;
     }
@@ -1927,6 +2002,7 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     p.proxy_active = use_proxy;
+    p.proxy_ui_active = use_proxy && proxy_ui_registered;
     if use_proxy {
         // Present one title frame. The FidelityFX swap chain calls the
         // generator and schedules both outputs itself.

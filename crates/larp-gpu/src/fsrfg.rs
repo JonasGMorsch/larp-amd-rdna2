@@ -74,9 +74,23 @@ fn async_enabled() -> bool {
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 // FidelityFX DX12 HWND proxy API (PR #18 / FidelityFX SDK).
+const REGISTER_UI_RESOURCE: u64 = 0x30002;
 const CREATE_SWAP_CHAIN: u64 = 0x30006;
 const WAIT_FOR_PRESENTS: u64 = 0x30007;
 const SWAP_CHAIN_VERSION: u64 = 0x3000b;
+
+/// `FfxApiUiCompositionFlags`: premultiplied alpha + internal UI double-buffering
+/// (safe with `allow_async = true` because AMD copies the UI texture on `gameQueue`).
+const UI_COMPOSITION_PREMUL_ALPHA: u32 = 1 << 0;
+const UI_COMPOSITION_DOUBLE_BUFFER: u32 = 1 << 1;
+
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+#[repr(C)]
+struct RegisterUiResource {
+    header: Header,
+    ui_resource: Resource,
+    flags: u32,
+}
 
 #[repr(C)]
 struct SwapChainDesc {
@@ -188,6 +202,7 @@ struct MemoryQuery {
 // The headers' layouts on x64.
 const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
+    assert!(std::mem::size_of::<RegisterUiResource>() == 72);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
     assert!(std::mem::size_of::<Prepare>() == 232);
@@ -448,6 +463,7 @@ pub(crate) struct Proxy {
     handle: ffx::Context,
     generator: Option<(ProxyKey, Context)>,
     armed: bool,
+    ui_registered: bool,
 }
 
 // SAFETY: The host presenter serializes access to the proxy. Contexts remain alive
@@ -489,7 +505,7 @@ impl Proxy {
             factory: factory.as_raw(),
             queue: queue.as_raw(),
         };
-        let mut proxy = Self { handle: std::ptr::null_mut(), generator: None, armed: false };
+        let mut proxy = Self { handle: std::ptr::null_mut(), generator: None, armed: false, ui_registered: false };
         // SAFETY: The request and all its pointers remain valid through creation.
         let result = unsafe { (api.create)(&mut proxy.handle, &mut request.header, std::ptr::null()) };
         if result != OK || output.is_null() || proxy.handle.is_null() {
@@ -530,7 +546,51 @@ impl Proxy {
         self.armed
     }
 
+    /// Registers (or unregisters when `None`) a premultiplied-alpha UI texture
+    /// (in `PIXEL_SHADER_RESOURCE`) for FidelityFX SwapChain native UI
+    /// composition onto both real and generated frames.
+    pub(crate) fn register_ui(&mut self, ui: Option<&ID3D12Resource>) -> bool {
+        if ui.is_none() && !self.ui_registered {
+            return true;
+        }
+        let Some(api) = ffx::api(ffx::Library::Amd) else {
+            return false;
+        };
+        let (ui_resource, flags) = match ui {
+            Some(tex) => (
+                ffx::resource(tex, ffx::STATE_PIXEL_READ),
+                UI_COMPOSITION_PREMUL_ALPHA | UI_COMPOSITION_DOUBLE_BUFFER,
+            ),
+            None => (Resource::NONE, 0),
+        };
+        let desc = RegisterUiResource {
+            header: Header::new(REGISTER_UI_RESOURCE),
+            ui_resource,
+            flags,
+        };
+        // SAFETY: live FidelityFX swap-chain context and stack-allocated descriptor.
+        let result = unsafe { (api.configure)(&mut self.handle, &desc.header) };
+        if result == OK {
+            self.ui_registered = ui.is_some();
+            if ui.is_some() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    tracing::info!("FSR proxy: native UI composition registered (premul alpha + double-buffered)");
+                });
+            }
+            true
+        } else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(result, "FSR proxy: RegisterUiResourceDX12 refused; falling back to HUD-less");
+            });
+            self.ui_registered = false;
+            false
+        }
+    }
+
     pub(crate) fn disable(&mut self, swap_chain: *mut c_void) {
+        self.register_ui(None);
         if !self.armed {
             return;
         }
@@ -564,6 +624,7 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        self.register_ui(None);
         if let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !self.handle.is_null()) {
             // SAFETY: The SDK context must drain and stop calling the generator
             // before the generator field is dropped.

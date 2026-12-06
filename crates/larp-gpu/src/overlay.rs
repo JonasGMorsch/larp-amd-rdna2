@@ -745,10 +745,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             SrcBlend: D3D12_BLEND_SRC_ALPHA,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            RenderTargetWriteMask: 0x7,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
             ..Default::default()
         };
         let mut formats = [DXGI_FORMAT(0); 8];

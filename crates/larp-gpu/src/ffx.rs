@@ -58,6 +58,7 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
+pub const STATE_PIXEL_READ: u32 = 1 << 3;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
 /// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID
@@ -154,20 +155,24 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     use windows::Win32::Graphics::Dxgi::Common::*;
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     /// `FfxApiResourceUsage`.
+    const RENDERTARGET: u32 = 1 << 0;
+    const UAV: u32 = 1 << 1;
     const DEPTH_TARGET: u32 = 1 << 2;
     const STENCIL_TARGET: u32 = 1 << 5;
-    const UAV: u32 = 1 << 1;
     let mut usage = match desc.Format {
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
         DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
         _ => 0,
     };
+    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+        usage |= RENDERTARGET;
+    }
     if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         usage |= UAV;
     }
