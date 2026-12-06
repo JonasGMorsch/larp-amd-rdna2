@@ -769,6 +769,8 @@ pub(crate) fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: 
     for w in &mut desc[(start + used).min(10)..10] {
         *w = 0;
     }
+    // Words 12..16 are console-only trailing fields never read by the host layer (a3e5531).
+    desc[12..16].fill(0);
     (resource, desc)
 }
 
