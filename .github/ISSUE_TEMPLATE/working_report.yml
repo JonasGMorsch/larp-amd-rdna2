@@ -1,0 +1,47 @@
+name: It works on my card
+description: Report that a release runs on your hardware, with how well. This tells us which RDNA 2 cards are covered.
+labels: ["compatibility"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Release
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      placeholder: RX 6700 XT, Adrenalin 25.x
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM and Windows version
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - Series S (series-s.cmd)
+        - Series X (series-x.cmd)
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Resolution, upscaler and frame generation
+      placeholder: 1080p, FSR Quality, FSR frame generation 2x
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: How it runs
+      description: How long you played, where (cutscenes, open world…), typical FPS, and anything odd you noticed.
+    validations:
+      required: true

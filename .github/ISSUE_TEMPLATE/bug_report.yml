@@ -1,0 +1,92 @@
+name: Bug report
+description: A crash, a visual problem, bad performance or anything else that went wrong with a release.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. Please fill in every field; without the GPU, driver and log we usually can't tell what happened.
+        **Never attach game files, saves or shader caches.**
+  - type: input
+    id: version
+    attributes:
+      label: Release
+      description: The version from the ZIP name or `BUILD.txt`.
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      description: From AMD Software (Adrenalin) → System, or Device Manager.
+      placeholder: RX 6650 XT, Adrenalin 25.x / driver 32.0.xxxxx
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM and Windows version
+      placeholder: Ryzen 5 5600, 16 GB, Windows 11 24H2
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - Series S (series-s.cmd)
+        - Series X (series-x.cmd)
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Resolution, upscaler and frame generation
+      description: What you chose in configure.cmd / in game.
+      placeholder: 1080p, FSR Quality, FSR frame generation 2x
+    validations:
+      required: true
+  - type: dropdown
+    id: cache
+    attributes:
+      label: Shader cache
+      options:
+        - First run (cache was empty)
+        - Ran preload-shaders.cmd first
+        - Cache from earlier runs
+        - Don't know
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. Screenshots or a short video help for visual problems.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where and when
+      description: Menu, cutscene, open world, a specific mission… and how long after starting. Does it happen every time?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Run `bin\larp.exe zip-logs` (it removes your Windows user name) and drag the ZIP from `logs\` here.
+        If the game crashed, also say whether an error dialog appeared and what it said.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I used the files from the release ZIP without replacing the executable or shaders.
+          required: true
+        - label: I did not attach game files, saves or shader caches.
+          required: true
