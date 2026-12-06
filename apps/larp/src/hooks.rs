@@ -2736,6 +2736,10 @@ pub fn rage9_detail(blake3_hex: &str, base: usize) {
     }
 
     // 5. LARP_WORLD_DIST_SCALE (0.05..=1.0) at +0x4fd06cb (reads table at +0x7453e24)
+    // Precomputes `[t0^2*s^2, t1^2*s^2, t2^2*s^2, 0.0]` from the title's own table
+    // and broadcasts scalar `xmm0[0]` into `xmm1` before `vmulps` (fixing the
+    // upstream PR #113 bug where lanes 1 and 2 multiplied by `xmm0[1..2] == 0.0`,
+    // which zeroed LOD1/LOD2 distances). Clobbers only `rax` and `xmm1`.
     if let Ok(spec) = std::env::var("LARP_WORLD_DIST_SCALE")
         && !is_off(&spec)
     {
@@ -2758,17 +2762,20 @@ pub fn rage9_detail(blake3_hex: &str, base: usize) {
                     0xc5, 0xf2, 0x59, 0xc0,
                     0xc5, 0xfa, 0x11, 0x40, 0x08,
                 ];
+                let s2 = scale * scale;
+                // SAFETY: exact build hash verified above; `base + TABLE_RVA` holds 3 f32 LOD distances.
+                let [t0, t1, t2] = unsafe {
+                    let p = (base + TABLE_RVA) as *const f32;
+                    [p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned()]
+                };
+                #[repr(C, align(16))]
+                struct ScaledTable([f32; 4]);
+                let table_ptr = Box::into_raw(Box::new(ScaledTable([t0 * t0 * s2, t1 * t1 * s2, t2 * t2 * s2, 0.0]))) as u64;
                 let mut code = Vec::with_capacity(ORIG.len());
-                code.push(0xb8); // mov eax, scale * scale
-                code.extend_from_slice(&(scale * scale).to_bits().to_le_bytes());
-                code.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
-                code.extend_from_slice(&[0xc5, 0xf0, 0xc6, 0xc9, 0x00]); // vshufps xmm1, xmm1, xmm1, 0
-                for at in [14usize, 22] {
-                    let disp = (TABLE_RVA as i64 - (RVA + at + 8) as i64) as i32;
-                    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0x0d]); // vmulps xmm1, xmm1, [rip+table]
-                    code.extend_from_slice(&disp.to_le_bytes());
-                }
-                code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
+                code.extend_from_slice(&[0xc5, 0xf8, 0xc6, 0xc8, 0x00]); // vshufps xmm1, xmm0, xmm0, 0
+                code.extend_from_slice(&[0x48, 0xb8]); // movabs rax, table_ptr
+                code.extend_from_slice(&table_ptr.to_le_bytes());
+                code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0x08]); // vmulps xmm1, xmm1, [rax]
                 code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
                 code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
                 code.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2
