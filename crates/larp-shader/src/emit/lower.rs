@@ -253,6 +253,25 @@ impl Readers {
     }
 }
 
+/// Returns the wave size annotation to emit on DXIL for a compute shader.
+fn emitted_wave_size(
+    console_lanes: bool,
+    one_wave: bool,
+    lds_dwords: u32,
+    host_wave32: bool,
+    wave: u32,
+    group: u32,
+) -> Option<u32> {
+    if console_lanes
+        || (one_wave && lds_dwords > 0)
+        || (!host_wave32 && wave == 64 && group.is_multiple_of(64))
+    {
+        Some(wave)
+    } else {
+        None
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -491,6 +510,15 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// Whether the lowered shader can emit a threadgroup barrier (`MEETING_MODE` / `s_barrier`).
+    has_group_barrier: bool,
+    /// Loop headers with `LaneExit::Jump` back-edges that exit cleanly via steered loop branches
+    /// instead of `abort_block() -> Term::Ret` when `has_group_barrier` is true.
+    jump_loop_exits: HashSet<usize>,
+    /// Natural loop bodies and intra-loop exit-reachability maps `(header, in_loop, reaches_exit)`.
+    steered_loops: Vec<(usize, Vec<bool>, Vec<bool>)>,
+    /// Blocks whose `LaneExit::Branch` condition may be steered on `LOOP_LIMIT`.
+    steered_branches: HashSet<usize>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1629,9 +1657,11 @@ const MEETING_MODE: u32 = 1 | 8;
 /// every way into and out of such a region passes a block all lanes run, and the waves meet
 /// there: before the exit of an all-lane block into a region with LDS accesses, and at the
 /// start of an all-lane block entered from one. Accesses in all-lane blocks get their own
-/// barrier as before. What that cannot order is a write and a read inside one region (blocks
-/// joined without an all-lane block between them): refused.
-/// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// barrier as before. What that cannot order is a write and a read, or a plain write and an
+/// atomic write, inside one region (blocks joined without an all-lane block between them):
+/// refused.
+/// shortcut: two plain writes (or two atomic writes) in one region are taken not to race on
+/// the same dword from both halves.
 ///
 /// `lane`: the lanes' numbers in a thread group that is one console wave ([`half_lane`]). A
 /// region that only lanes of one half of the console wave enter (lanes 0..31, or 32..63: one
@@ -1671,9 +1701,11 @@ fn lds_meetings(
             }
         }
     }
-    // per region: LDS reads, LDS writes
+    // per region: LDS reads, LDS writes (plain ds_write* vs atomic)
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut plain_writes = vec![false; n];
+    let mut atomic_writes = vec![false; n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -1688,12 +1720,17 @@ fn lds_meetings(
                 reads[r] = true;
             } else {
                 writes[r] = true;
+                if name.starts_with("ds_write") {
+                    plain_writes[r] = true;
+                } else {
+                    atomic_writes[r] = true;
+                }
             }
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
-    for r in (0..n).filter(|&r| reads[r] && writes[r]) {
+    for r in (0..n).filter(|&r| (reads[r] && writes[r]) || (plain_writes[r] && atomic_writes[r])) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
@@ -2766,8 +2803,8 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
+            if let Some(w) = emitted_wave_size(console_lanes, one_wave, s.lds_dwords, host_uses_wave32(), wave, group) {
+                s.wave_size = Some(w);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -2980,6 +3017,10 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            has_group_barrier: false,
+            jump_loop_exits: HashSet::new(),
+            steered_loops: Vec::new(),
+            steered_branches: HashSet::new(),
         }
     }
 
@@ -3633,6 +3674,10 @@ impl<'a> Lower<'a> {
                 }
             }
             self.ways = crate::ir::ways(p);
+        }
+        self.detect_group_barriers();
+        if self.has_group_barrier {
+            self.plan_jump_loop_exits(&order);
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -5382,6 +5427,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.has_group_barrier = true;
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -6716,13 +6762,13 @@ impl<'a> Lower<'a> {
         addr: Option<&Operand>,
         data: &[Operand],
         elements: &[(u32, u32)],
-    ) -> Option<(V, Vec<(u32, u32)>)> {
+    ) -> Option<(Option<V>, Vec<(u32, u32)>)> {
         let StageIo::Cs(cs) = self.x.native.io else { return None };
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
         let j = (0..i).rev().find(|&j| insts[j].write(Reg::S(EXEC)).is_some())?;
         let Fields::Valu(cmp) = &insts[j].fields else { return None };
-        if insts[j].name() != "v_cmpx_eq_u32" {
+        if !matches!(insts[j].name(), "v_cmpx_eq_u32" | "v_cmpx_eq_i32") {
             return None;
         }
         let place = match cmp.src.as_slice() {
@@ -6760,9 +6806,8 @@ impl<'a> Lower<'a> {
         if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
             return None;
         }
-        let constant = |op: &Operand| -> Option<u32> {
-            let Operand::Vector { reg, .. } = *op else { return None };
-            let k = (j + 1..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
+        let constant_reg = |reg: u8| -> Option<u32> {
+            let k = (0..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
             let Fields::Valu(mov) = &insts[k].fields else { return None };
             if insts[k].name() != "v_mov_b32" || mov.sdwa.is_some() || mov.dpp.is_some() {
                 return None;
@@ -6773,27 +6818,22 @@ impl<'a> Lower<'a> {
                 _ => None,
             }
         };
-        let at = constant(addr?)?;
+        let Operand::Vector { reg: areg, .. } = *addr? else { return None };
+        let at = constant_reg(areg)?;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
-            if w != 1 {
-                return None;
+            let Operand::Vector { reg: dreg, .. } = *data.get(e)? else { return None };
+            for k in 0..w {
+                let bytes = at.checked_add(off + 4 * k)?;
+                if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+                    return None;
+                }
+                let r = dreg.checked_add(u8::try_from(k).ok()?)?;
+                out.push((bytes, constant_reg(r)?));
             }
-            let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
-                return None;
-            }
-            out.push((bytes, constant(data.get(e)?)?));
         }
-        let flat = if self.console_lanes {
-            self.s.flags |= flags::WAVE_OPS;
-            self.console_thread()
-        } else {
-            let (e, i32t) = (self.s.entry, self.s.t.i32);
-            self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
-        };
-        let (c, zero) = (self.cur, self.s.m.i32(0));
-        Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))
+        let pre_guard = self.guard(b, j).ok()?;
+        Some((pre_guard, out))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -6939,7 +6979,7 @@ impl<'a> Lower<'a> {
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
         // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
         let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
+            Some(g) if name.starts_with("ds_read") => Some(g),
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
@@ -7076,8 +7116,8 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
-                let at = self.begin_guarded(Some(first));
+            if let Some((pre_guard, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
+                let at = self.begin_guarded(pre_guard);
                 for (bytes, x) in constants {
                     let (index, x) = (self.s.m.i32(bytes / 4), self.s.m.i32(x));
                     let lds = self.s.lds();
@@ -7334,6 +7374,7 @@ impl<'a> Lower<'a> {
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.has_group_barrier = true;
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
@@ -7394,6 +7435,7 @@ impl<'a> Lower<'a> {
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
                 let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                self.has_group_barrier = true;
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -7516,6 +7558,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.has_group_barrier = true;
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -10008,7 +10051,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, b, guard);
         self.free_on = false;
         self.src0 = None;
         r
@@ -10153,7 +10196,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, b: usize, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -10462,7 +10505,7 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = inst
                     .read(Reg::S(crate::ir::VCC))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
+                    .and_then(|v| self.x.st.mask_in(b, v))
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
@@ -10816,7 +10859,7 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask.and_then(|m| self.x.st.mask_in(b, m)) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
@@ -10869,7 +10912,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|m| self.x.st.mask_in(b, m))
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {
@@ -11582,7 +11625,7 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            let nan = self.is_nan_f32(a);
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -12778,13 +12821,13 @@ impl<'a> Lower<'a> {
             0 => (1, 1),
             1 => (2, 2),
             2 => (4, 3),
-            // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // Sampled or sized (`dim = 3` covers both cubes and cube arrays;
+            // lowered uniformly as DXIL `TextureCubeArray`, see `cube_direction`).
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (9, 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -13074,7 +13117,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if kind == 9 { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -13094,7 +13137,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if kind == 9 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -13112,9 +13155,10 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if kind == 9 {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2]);
                     cs[..3].copy_from_slice(&dir);
+                    cs[3] = slice;
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -13164,7 +13208,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if kind == 9 {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -13252,7 +13296,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if kind == 9 { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -13291,7 +13335,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if kind == 9 => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -13373,7 +13417,7 @@ impl<'a> Lower<'a> {
                         return Err("a gather of several channels");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
+                        && matches!(coords, 2 | 3)
                         && spatial == 2
                     {
                         // The host's gather has no level: it read level 0
@@ -13424,6 +13468,17 @@ impl<'a> Lower<'a> {
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
+                        let slice = if coords == 3 {
+                            let n = self.s.m.extract(c, d, 2);
+                            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                            let last = self.s.m.bin(c, Bin::Sub, n, one);
+                            let z = self.unary(26, cs[2]); // round to nearest
+                            let z = self.binary(35, z, zero); // maximum
+                            let z = self.binary(36, z, last); // minimum
+                            self.s.m.cast(c, Cast::FpToSi, z, i32t)
+                        } else {
+                            iu
+                        };
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
@@ -13434,7 +13489,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                         }
@@ -13489,6 +13544,8 @@ impl<'a> Lower<'a> {
         };
         let channels: Vec<u32> = if op == 73 {
             vec![0, 1, 2, 3]
+        } else if matches!(op, 64 | 65) {
+            vec![0]
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
@@ -13542,10 +13599,12 @@ impl<'a> Lower<'a> {
     /// The direction a cube sample's face coordinates stand for: the
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// The direction and array slice a cube sample's face coordinates stand
+    /// for: the console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
+    /// `|v_cubema|`, plus 1.5) and the face id (`8 * slice + face_id`, with
+    /// `face_id` from `v_cubeid`), which the host's cube-array sampling turns
+    /// back into the same texel.
+    fn cube_direction(&mut self, s: V, t: V, face: V) -> ([V; 3], V) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -13560,21 +13619,27 @@ impl<'a> Lower<'a> {
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let seven = self.s.m.i32(7);
+        let three_bits = self.s.m.i32(3);
+        let face_id = self.s.m.bin(c, Bin::And, f, seven);
+        let slice = self.s.m.bin(c, Bin::LShr, f, three_bits);
+        let slice = self.s.m.cast(c, Cast::UiToFp, slice, self.s.t.f32);
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                let is = self.s.m.cmp(c, pred::EQ, face_id, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -13633,7 +13698,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        let d16 = (name.starts_with("buffer_") || name.starts_with("tbuffer_")) && name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -14011,8 +14076,35 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            let vals = self.format_load(h, off, f, count)?;
+            if d16 {
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let integer = matches!(numeric, Numeric::Uint | Numeric::Sint);
+                let low = self.s.m.i32(0xffff);
+                let k16 = self.s.m.i32(16);
+                for k in 0..count.div_ceil(2) {
+                    let mut packed = None;
+                    for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                        let v = vals[ch as usize];
+                        let h = if integer {
+                            self.s.m.bin(c, Bin::And, v, low)
+                        } else {
+                            self.f16_bits(v, false)
+                        };
+                        packed = Some(match packed {
+                            Some(hi) => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, h, hi)
+                            }
+                            None => h,
+                        });
+                    }
+                    self.write(inst, Reg::V(reg + k as u8), packed.expect("a channel"), guard);
+                }
+            } else {
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -14438,6 +14530,148 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Detects upfront whether any reachable block or Wave32 split/exchange mode
+    /// can emit a threadgroup barrier (`MEETING_MODE` or `s_barrier`).
+    fn detect_group_barriers(&mut self) {
+        let p = self.x.p;
+        if (self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local)
+            || self.gone_slot.is_some()
+            || (self.halves.is_some() && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 32))
+        {
+            self.has_group_barrier = true;
+            return;
+        }
+        if self.split_lds {
+            let meet_kept = self.lds_meet.as_ref().is_some_and(|(_, m)| {
+                m.iter().enumerate().any(|(b, x)| {
+                    self.block[b].is_some()
+                        && ((x.start && !self.lds_left.start.get(b).copied().unwrap_or(false))
+                            || (x.exit && !self.lds_left.exit.get(b).copied().unwrap_or(false)))
+                })
+            });
+            let lds_access_kept = p.blocks.iter().enumerate().any(|(b, blk)| {
+                self.block[b].is_some()
+                    && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+                    && blk.insts.iter().enumerate().any(|(i, inst)| {
+                        let name = inst.name();
+                        matches!(inst.fields, Fields::Ds { .. })
+                            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+                            && !self.lds_left.reads.contains(&(b, i))
+                    })
+            });
+            if meet_kept || lds_access_kept {
+                self.has_group_barrier = true;
+                return;
+            }
+        }
+        self.has_group_barrier = p.blocks.iter().enumerate().any(|(b, blk)| {
+            self.block[b].is_some()
+                && !self.no_barrier.contains(&b)
+                && blk.insts.iter().any(|inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier")
+        });
+    }
+
+    /// For loops with a `LaneExit::Jump` back-edge when group barriers exist,
+    /// identifies loop exit branches that can steer lanes out cleanly on
+    /// `LOOP_LIMIT` instead of early-returning via `abort_block()`.
+    fn plan_jump_loop_exits(&mut self, order: &[usize]) {
+        let n = self.x.p.blocks.len();
+        let succs = |e: LaneExit| -> [Option<usize>; 2] {
+            match e {
+                LaneExit::Jump(t) => [Some(t), None],
+                LaneExit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+                LaneExit::End | LaneExit::Indirect => [None, None],
+            }
+        };
+        let mut st_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in order {
+            for s in succs(self.x.st.exits[b]).into_iter().flatten() {
+                if self.block[s].is_some() {
+                    st_preds[s].push(b);
+                }
+            }
+        }
+        for &header in order {
+            if !self.counters.contains_key(&header) {
+                continue;
+            }
+            let has_jump_back = st_preds[header]
+                .iter()
+                .any(|&q| self.rpo[header] <= self.rpo[q] && matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == header));
+            if !has_jump_back {
+                continue;
+            }
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut work: Vec<usize> = st_preds[header]
+                .iter()
+                .copied()
+                .filter(|&q| self.rpo[header] <= self.rpo[q])
+                .collect();
+            while let Some(u) = work.pop() {
+                if !in_loop[u] {
+                    in_loop[u] = true;
+                    work.extend(st_preds[u].iter().copied());
+                }
+            }
+            let mut reaches_exit = vec![false; n];
+            let mut has_exit = false;
+            for &u in order {
+                if !in_loop[u] {
+                    continue;
+                }
+                if succs(self.x.st.exits[u])
+                    .into_iter()
+                    .flatten()
+                    .any(|s| self.block[s].is_some() && !in_loop[s])
+                {
+                    reaches_exit[u] = true;
+                    has_exit = true;
+                }
+            }
+            if !has_exit {
+                continue;
+            }
+            // Propagate exit reachability backward across forward intra-loop edges.
+            loop {
+                let mut changed = false;
+                for &u in order.iter().rev() {
+                    if !in_loop[u] || reaches_exit[u] {
+                        continue;
+                    }
+                    let reaches = succs(self.x.st.exits[u]).into_iter().flatten().any(|s| {
+                        self.block[s].is_some() && in_loop[s] && self.rpo[s] > self.rpo[u] && reaches_exit[s]
+                    });
+                    if reaches {
+                        reaches_exit[u] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if !reaches_exit[header] {
+                continue;
+            }
+            self.jump_loop_exits.insert(header);
+            for &u in order {
+                if !in_loop[u] {
+                    continue;
+                }
+                if let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[u] {
+                    let can_exit = |to: usize| {
+                        self.block[to].is_some() && (!in_loop[to] || (self.rpo[to] > self.rpo[u] && reaches_exit[to]))
+                    };
+                    if can_exit(taken) != can_exit(not_taken) {
+                        self.steered_branches.insert(u);
+                    }
+                }
+            }
+            self.steered_loops.push((header, in_loop, reaches_exit));
+        }
+    }
+
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
@@ -14452,9 +14686,19 @@ impl<'a> Lower<'a> {
                 Term::Br(self.block[t].expect("reachable"))
             }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.has_group_barrier && self.jump_loop_exits.contains(&t) {
+                    let (next, limit) = self.advance_iteration(t);
+                    if super::loop_report() {
+                        let stop = self.s.m.cmp(self.cur, pred::IUGE, next, limit);
+                        self.emit_loop_report(t, stop);
+                    }
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -14549,6 +14793,34 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // When a group barrier is present, steer lanes inside `LaneExit::Jump` loops
+                // cleanly out of the loop's natural exits once the header counter hits the limit.
+                let mut cond = cond;
+                if self.has_group_barrier {
+                    for &(header, ref in_loop, ref reaches_exit) in &self.steered_loops {
+                        if !in_loop[b] {
+                            continue;
+                        }
+                        let can_exit = |to: usize| {
+                            self.block[to].is_some()
+                                && (!in_loop[to] || (self.rpo[to] > self.rpo[b] && reaches_exit[to]))
+                        };
+                        let t_exits = can_exit(taken) && !(back(self, taken) && taken == header);
+                        let f_exits = can_exit(not_taken) && !(back(self, not_taken) && not_taken == header);
+                        if t_exits == f_exits {
+                            continue;
+                        }
+                        let phi = self.counters[&header].0;
+                        let limit = self.s.m.i32(self.effective_loop_limit());
+                        cond = if t_exits {
+                            let stop = self.s.m.cmp(self.cur, pred::IUGE, phi, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, phi, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        };
+                    }
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
@@ -14575,7 +14847,10 @@ impl<'a> Lower<'a> {
                 } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if back(self, not_taken) {
+                } else {
+                    cond
+                };
+                let cond = if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
@@ -14624,6 +14899,31 @@ impl<'a> Lower<'a> {
             let z = self.s.m.i32(0);
             incoming.push((z, via));
         }
+    }
+
+    fn effective_loop_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 9,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
+    fn advance_iteration(&mut self, to: usize) -> (V, V) {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.s.m.i32(self.effective_loop_limit());
+        (next, limit)
+    }
+
+    fn emit_loop_report(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
     }
 
     /// A back edge to header `to` (a back edge keeps its block, no
@@ -14683,10 +14983,7 @@ impl<'a> Lower<'a> {
     /// limit of loop `to`) say which program and loop, in a block only they run. The code
     /// after it goes on in the block after that block (`self.cur`).
     fn report_limit(&mut self, to: usize, stop: V) {
-        let at = self.begin_guarded(Some(stop));
-        let offset = self.x.p.blocks[to].offset as u32;
-        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-        self.end_guarded(at, &[]);
+        self.emit_loop_report(to, stop);
     }
 
     /// Whether count `next` is at or above the iteration limit, in the current block.
@@ -14698,35 +14995,14 @@ impl<'a> Lower<'a> {
     /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
     /// in the current block; the caller hands the count to the header's phi.
     fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
-        let c = self.cur;
-        let (phi, _) = self.counters[&to];
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.iteration_limit();
-        let over = self.s.m.cmp(c, p, next, limit);
+        let (next, limit) = self.advance_iteration(to);
+        let over = self.s.m.cmp(self.cur, p, next, limit);
         (over, next)
     }
 
     /// The iteration limit of this program's loops, as a constant.
     fn iteration_limit(&mut self) -> V {
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        self.s.m.i32(limit)
+        self.s.m.i32(self.effective_loop_limit())
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -14827,6 +15103,7 @@ impl<'a> Lower<'a> {
                     // the loop at the limit, whatever its condition says)
                     && !self.latch_next.contains_key(&taken)
                     && !self.latch_next.contains_key(&not_taken)
+                    && !self.steered_branches.contains(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -15070,4 +15347,121 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::{Encoding, Fields, Instruction};
+    use crate::ir::{Block, Exit, Inst, Program};
+    use crate::structure::{Bool, LaneExit, Structured};
+
+    fn ds_inst(opcode: u16, expected_name: &str) -> Inst {
+        let machine = Instruction {
+            offset: 0,
+            encoding: Encoding::Ds,
+            opcode,
+            words: vec![0, 0],
+        };
+        assert_eq!(machine.name(), Some(expected_name));
+        Inst {
+            machine,
+            fields: Fields::Ds {
+                dst: None,
+                addr: None,
+                data: Vec::new(),
+                offset0: 0,
+                offset1: 0,
+                gds: false,
+            },
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn program_with_divergent_ds(insts: Vec<Inst>) -> (Program, Structured) {
+        let blocks = vec![
+            Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::Branch { taken: 1, not_taken: 2 },
+            },
+            Block {
+                offset: 8,
+                preds: vec![0],
+                phis: Vec::new(),
+                insts,
+                exit: Exit::Jump(2),
+            },
+            Block {
+                offset: 16,
+                preds: vec![0, 1],
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+        ];
+        let program = Program {
+            wave64: true,
+            vgprs: 8,
+            blocks,
+            inputs: Vec::new(),
+        };
+        let st = Structured::test_with_exits(vec![
+            LaneExit::Branch { when: Bool::TRUE, taken: 1, not_taken: 2 },
+            LaneExit::Jump(2),
+            LaneExit::End,
+        ]);
+        (program, st)
+    }
+
+    #[test]
+    fn lds_meetings_refuses_mixed_plain_and_atomic_writes_but_allows_same_class_writes() {
+        let all = [true, false, true];
+
+        let (mixed_p, mixed_st) = program_with_divergent_ds(vec![
+            ds_inst(0x00d, "ds_write_b32"),
+            ds_inst(0x000, "ds_add_u32"),
+        ]);
+        assert!(lds_meetings(&mixed_p, &mixed_st, &all, None).is_none());
+
+        let (plain_p, plain_st) = program_with_divergent_ds(vec![
+            ds_inst(0x00d, "ds_write_b32"),
+            ds_inst(0x00d, "ds_write_b32"),
+        ]);
+        let plain_meet = lds_meetings(&plain_p, &plain_st, &all, None)
+            .expect("same-class plain ds_write* writes may meet at region boundaries");
+        assert!(plain_meet[0].exit);
+        assert!(plain_meet[0].exit_writes);
+        assert!(plain_meet[2].start);
+
+        let (atomic_p, atomic_st) = program_with_divergent_ds(vec![
+            ds_inst(0x000, "ds_add_u32"),
+            ds_inst(0x000, "ds_add_u32"),
+        ]);
+        let atomic_meet = lds_meetings(&atomic_p, &atomic_st, &all, None)
+            .expect("same-class atomic LDS writes may meet at region boundaries");
+        assert!(atomic_meet[0].exit);
+        assert!(atomic_meet[0].exit_writes);
+        assert!(atomic_meet[2].start);
+    }
+
+    #[test]
+    fn emitted_wave_size_differs_between_wave32_and_wave64_hosts_for_multi_wave_groups() {
+        // Multi-wave Wave64 group without console_lanes/one_wave: annotated as 64 only on Wave64 hosts.
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 128), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 256), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 0, true, 64, 128), None);
+        assert_eq!(emitted_wave_size(false, false, 0, true, 64, 256), None);
+
+        // Groups not a multiple of 64 or lowered as Wave32 do not keep Wave64 annotation.
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 32), None);
+        assert_eq!(emitted_wave_size(false, false, 0, false, 32, 128), None);
+
+        // Single-wave LDS or console_lanes paths still annotate on both hosts.
+        assert_eq!(emitted_wave_size(false, true, 16, true, 32, 64), Some(32));
+        assert_eq!(emitted_wave_size(true, false, 0, false, 64, 64), Some(64));
+    }
 }

@@ -54,6 +54,7 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 struct TargetViews {
     rtvs: ID3D12DescriptorHeap,
     dsvs: ID3D12DescriptorHeap,
+    uavs: ID3D12DescriptorHeap,
 }
 
 thread_local! {
@@ -132,12 +133,43 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RUN_OWN_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUBMIT_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveGuard(&'static std::sync::atomic::AtomicUsize);
+
+impl ActiveGuard {
+    fn enter(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
 /// still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+/// Safe quarantine fence value for deferring GPU-visible frees even while a
+/// `Host::submit` or `Host::run_own` is active before `STARTED` advances.
+pub(crate) fn safe_stamp() -> u64 {
+    let active = RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0
+        || SUBMIT_IN_PROGRESS.load(Ordering::SeqCst) > 0;
+    let started = STARTED.load(Ordering::SeqCst);
+    let finished = FINISHED.load(Ordering::SeqCst);
+    if active && started <= finished {
+        started + 1
+    } else {
+        started
+    }
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -226,6 +258,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) piece_id: u64,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -995,17 +1028,21 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let active = RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0
+        || SUBMIT_IN_PROGRESS.load(Ordering::SeqCst) > 0;
+    let started = STARTED.load(Ordering::SeqCst);
+    let finished = FINISHED.load(Ordering::SeqCst);
+    if !active && started <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
+    let stamp = if active && started <= finished { started + 1 } else { started };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((stamp, Retired(Box::new(object))));
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1019,17 +1056,21 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let active = RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0
+        || SUBMIT_IN_PROGRESS.load(Ordering::SeqCst) > 0;
+    let started = STARTED.load(Ordering::SeqCst);
+    let finished = FINISHED.load(Ordering::SeqCst);
+    if !active && started <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
+    let stamp = if active && started <= finished { started + 1 } else { started };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED_RELEASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+        .push((stamp, bytes, Box::new(object)));
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -6459,7 +6500,7 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -6611,6 +6652,7 @@ impl Host {
                     offset: send.offset,
                     at: 0,
                     len: send.len,
+                    piece_id: 0,
                 })
                 .collect();
             self.copy_send(number, &copies);
@@ -6916,7 +6958,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let copies = crate::pieces::take(number);
         if copies.is_empty() {
             return;
         }
@@ -8810,6 +8852,7 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            self.behind_copies(crate::queues::GRAPHICS);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -9057,6 +9100,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        let _active = ActiveGuard::enter(&RUN_OWN_ACTIVE);
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -9153,6 +9197,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let _active = ActiveGuard::enter(&SUBMIT_IN_PROGRESS);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -9968,8 +10013,8 @@ impl Host {
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
-    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// render target, depth, and unordered access.
+    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
         TARGET_VIEWS.with(|views| {
             let views = views.get_or_init(|| {
                 let heap = |kind, count| {
@@ -9986,10 +10031,17 @@ impl Host {
                 TargetViews {
                     rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
                     dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    uavs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1),
                 }
             });
             // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            unsafe {
+                (
+                    views.rtvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.dsvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.uavs.GetCPUDescriptorHandleForHeapStart(),
+                )
+            }
         })
     }
 
@@ -10050,6 +10102,12 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+
+    /// This thread's own non-shader-visible unordered access slot, valid until
+    /// another UAV clear on this thread overwrites it.
+    pub(crate) fn uav_slot(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.target_views().2
     }
 }
 
@@ -10372,7 +10430,12 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated(&self, resource: usize, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        if written && resource != 0 {
+            self.deferred().wrote.entry(resource).or_insert_with(|| copy.clone());
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
