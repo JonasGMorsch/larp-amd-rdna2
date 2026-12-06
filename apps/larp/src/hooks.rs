@@ -2608,3 +2608,174 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+/// Opt-in RAGE 9 shadow, volumetric and world-LOD distance patches ported from
+/// ReVIctory PR #113 / VIctory-xmem PR #211 (verified against build 1.0.2.1;
+/// every site is byte-checked via `larp_loader::patch` before writing):
+/// - `LARP_SHADOW_CASCADES=1..3` (sun shadow cascades, default 4)
+/// - `LARP_SHADOW_DIST=low|min|1|on` (zeroes extended & cascade shadow distance)
+/// - `LARP_LOW_SHADOWS=512|768|1024|1280|1536|2048` (sun shadow map resolution)
+/// - `LARP_LOW_VOLUMETRIC=1|on|low|128` (volumetric/reflection map 128px / 7 mips)
+/// - `LARP_WORLD_DIST_SCALE=0.05..1.0` (scales squared world LOD0/LOD1/LOD2 distances)
+pub fn rage9_detail(blake3_hex: &str, base: usize) {
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        return;
+    }
+    let is_off = |s: &str| {
+        let t = s.trim();
+        t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off")
+    };
+    let mut apply = |rva: usize, what: &str, value: &str, expected: &[u8], code: &[u8]| {
+        debug_assert_eq!(expected.len(), code.len());
+        // SAFETY: exact build hash verified above, mapped at `base`, no title
+        // threads running yet, and `larp_loader::patch` byte-checks `expected`.
+        match unsafe { larp_loader::patch(base + rva, expected, code) } {
+            Ok(()) => tracing::info!(site = format_args!("{rva:#x}"), what, value, "rage9: patched"),
+            Err(e) => tracing::warn!(site = format_args!("{rva:#x}"), what, value, error = %e, "rage9: not patched"),
+        }
+    };
+
+    // 1. LARP_SHADOW_CASCADES (1..=3) at +0x5705b63: `mov dword [rip+0x2dd72cb], 4`
+    if let Ok(spec) = std::env::var("LARP_SHADOW_CASCADES")
+        && !is_off(&spec)
+    {
+        match spec.trim().parse::<u32>() {
+            Ok(c @ 1..=3) => {
+                const RVA: usize = 0x5705b63;
+                const ORIG: [u8; 10] = [0xc7, 0x05, 0xcb, 0x72, 0xdd, 0x02, 0x04, 0x00, 0x00, 0x00];
+                let mut code = ORIG;
+                code[6..10].copy_from_slice(&c.to_le_bytes());
+                apply(RVA, "shadow cascade count", &c.to_string(), &ORIG, &code);
+            }
+            _ => tracing::warn!(value = %spec, "rage9: LARP_SHADOW_CASCADES expects 1, 2 or 3 (or 0/off)"),
+        }
+    }
+
+    // 2. LARP_SHADOW_DIST (low/min/1/on) at +0x5ad09fd & +0x5ad0a66
+    if let Ok(spec) = std::env::var("LARP_SHADOW_DIST")
+        && !is_off(&spec)
+    {
+        if matches!(spec.trim().to_ascii_lowercase().as_str(), "low" | "min" | "1" | "on") {
+            const MIN_CODE: [u8; 8] = [0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90];
+            const ORIG_EXT: [u8; 8] = [0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00];
+            const ORIG_CAS: [u8; 8] = [0xc5, 0xfa, 0x10, 0x86, 0xbc, 0x00, 0x00, 0x00];
+            apply(0x5ad09fd, "extended shadow distance", "min", &ORIG_EXT, &MIN_CODE);
+            apply(0x5ad0a66, "4-cascade shadow distance", "min", &ORIG_CAS, &MIN_CODE);
+        } else {
+            tracing::warn!(value = %spec, "rage9: LARP_SHADOW_DIST expects low/min/1/on (or 0/off)");
+        }
+    }
+
+    // 3. LARP_LOW_SHADOWS (512/768/1024/1280/1536/2048) at +0x1ce8bb0
+    if let Ok(spec) = std::env::var("LARP_LOW_SHADOWS")
+        && !is_off(&spec)
+    {
+        const RVA: usize = 0x1ce8bb0;
+        const ORIG: [u8; 35] = [
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20,
+            0xbe, 0x00, 0x04, 0x00, 0x00,
+            0x83, 0xfa, 0x03,
+            0x77, 0x0d,
+            0x89, 0xd0,
+            0x4c, 0x8d, 0x15, 0x2e, 0x64, 0x6f, 0x04,
+            0x41, 0x8b, 0x34, 0x82,
+            0x48, 0x8b, 0x7c, 0x24, 0x60,
+        ];
+        match spec.trim().parse::<u32>() {
+            Ok(res @ (512 | 768 | 1024 | 1280 | 1536 | 2048)) => {
+                let mut code = ORIG;
+                let table_idx = match res {
+                    512 | 768 => {
+                        code[7] = 0xbe;
+                        code[8..12].copy_from_slice(&res.to_le_bytes());
+                        None
+                    }
+                    1024 => None,
+                    1280 => Some(1u32),
+                    1536 => Some(0u32),
+                    2048 => Some(2u32),
+                    _ => unreachable!(),
+                };
+                match table_idx {
+                    Some(idx) => {
+                        code[12] = 0xba;
+                        code[13..17].copy_from_slice(&idx.to_le_bytes());
+                        code[17..19].copy_from_slice(&[0x89, 0xd0]);
+                    }
+                    None => code[12..19].copy_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]),
+                }
+                apply(RVA, "shadow map resolution", &format!("{res}px"), &ORIG, &code);
+            }
+            _ => tracing::warn!(value = %spec, "rage9: LARP_LOW_SHADOWS expects 512, 768, 1024, 1280, 1536 or 2048"),
+        }
+    }
+
+    // 4. LARP_LOW_VOLUMETRIC (1/on/low/128/true) at +0x1c9bea0
+    if let Ok(spec) = std::env::var("LARP_LOW_VOLUMETRIC")
+        && !is_off(&spec)
+    {
+        if matches!(spec.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "128" | "true") {
+            const RVA: usize = 0x1c9bea0;
+            const ORIG: [u8; 46] = [
+                0x31, 0xc0, 0x85, 0xc9, 0xb9, 0x80, 0x00, 0x00, 0x00,
+                0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06, 0x01,
+                0x0f, 0x9f, 0xc0,
+                0xc4, 0xe2, 0x79, 0xf7, 0xc9,
+                0x89, 0x05, 0x82, 0x57, 0x8b, 0x06,
+                0x83, 0xc0, 0x07,
+                0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06,
+                0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06,
+                0xc3,
+            ];
+            let mut code = ORIG;
+            code[16..19].copy_from_slice(&[0x90, 0x90, 0x90]);
+            apply(RVA, "volumetric/reflection map resolution", "128px/7mips", &ORIG, &code);
+        } else {
+            tracing::warn!(value = %spec, "rage9: LARP_LOW_VOLUMETRIC expects 1/on/low/128 (or 0/off)");
+        }
+    }
+
+    // 5. LARP_WORLD_DIST_SCALE (0.05..=1.0) at +0x4fd06cb (reads table at +0x7453e24)
+    if let Ok(spec) = std::env::var("LARP_WORLD_DIST_SCALE")
+        && !is_off(&spec)
+    {
+        match spec.trim().parse::<f32>().ok().filter(|s| s.is_finite() && (0.05..=1.0).contains(s)) {
+            Some(scale) => {
+                const RVA: usize = 0x4fd06cb;
+                const TABLE_RVA: usize = 0x7453e24;
+                const ORIG: [u8; 65] = [
+                    0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02,
+                    0x48, 0x8b, 0x07,
+                    0xc5, 0xf2, 0x59, 0xc9,
+                    0xc5, 0xf2, 0x59, 0xc8,
+                    0xc5, 0xfa, 0x11, 0x08,
+                    0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48, 0x02,
+                    0xc5, 0xf2, 0x59, 0xc9,
+                    0xc5, 0xf2, 0x59, 0xc8,
+                    0xc5, 0xfa, 0x11, 0x48, 0x04,
+                    0xc5, 0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02,
+                    0xc5, 0xf2, 0x59, 0xc9,
+                    0xc5, 0xf2, 0x59, 0xc0,
+                    0xc5, 0xfa, 0x11, 0x40, 0x08,
+                ];
+                let mut code = Vec::with_capacity(ORIG.len());
+                code.push(0xb8); // mov eax, scale * scale
+                code.extend_from_slice(&(scale * scale).to_bits().to_le_bytes());
+                code.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
+                code.extend_from_slice(&[0xc5, 0xf0, 0xc6, 0xc9, 0x00]); // vshufps xmm1, xmm1, xmm1, 0
+                for at in [14usize, 22] {
+                    let disp = (TABLE_RVA as i64 - (RVA + at + 8) as i64) as i32;
+                    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0x0d]); // vmulps xmm1, xmm1, [rip+table]
+                    code.extend_from_slice(&disp.to_le_bytes());
+                }
+                code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
+                code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
+                code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
+                code.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2
+                code.resize(ORIG.len(), 0x90);
+                apply(RVA, "world LOD distance scale", &format!("{scale:.2}"), &ORIG, &code);
+            }
+            None => tracing::warn!(value = %spec, "rage9: LARP_WORLD_DIST_SCALE expects 0.05 to 1.0 (or 0/off)"),
+        }
+    }
+}
