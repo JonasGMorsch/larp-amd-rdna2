@@ -13326,6 +13326,8 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else {
+                    crate::reflex::sync_fsr_swap_chain(&p.swap_chain);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

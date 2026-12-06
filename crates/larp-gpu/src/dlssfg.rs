@@ -943,6 +943,8 @@ struct Presenting {
     anchor: Option<(u64, Instant)>,
     /// Next slot in `Pictures::proxy_hudless`.
     proxy_hudless_slot: usize,
+    /// True while AMD's FidelityFX swap-chain proxy (`LARP_FSR_PROXY=1`) drives generation.
+    proxy_active: bool,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -981,6 +983,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             proxy_hudless_slot: 0,
+            proxy_active: false,
         })
     }
 
@@ -1106,12 +1109,17 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(shown);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        if self.proxy_active {
+            crate::reflex::sync_fsr_swap_chain(&self.swap_chain);
+        } else {
+            crate::reflex::set_fg_frame_type(shown != Shown::Kept);
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
@@ -1910,12 +1918,14 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.proxy_active = false;
         p.show(host, Shown::Kept);
         return true;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.proxy_active = use_proxy;
     if use_proxy {
         // Present one title frame. The FidelityFX swap chain calls the
         // generator and schedules both outputs itself.

@@ -64,7 +64,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::core::{GUID, Interface};
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -95,7 +96,75 @@ struct Marker {
     reserved: [u8; 56],
 }
 
-const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
+/// `IAmdExtAntiLagApi` GUID (`ffx_antilag2_dx12.h`).
+const IID_IAMD_EXT_ANTILAG_API: GUID = GUID::from_values(
+    0x4408_5fbe,
+    0xe839,
+    0x40c5,
+    [0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6],
+);
+
+/// `IID_IFfxAntiLag2Data` GUID (`AntiLag2-SDK` README): poked into the DXGI
+/// swap chain's private data so FidelityFX 3.1.1+ (`LARP_FSR_PROXY=1`) calls
+/// `SetFrameGenFrameType` automatically for each real and interpolated frame.
+const IID_IFFX_ANTILAG2_DATA: GUID = GUID::from_values(
+    0x5083_ae5b,
+    0x8070,
+    0x4fca,
+    [0x8e, 0xe5, 0x35, 0x82, 0xdd, 0x36, 0x7d, 0x13],
+);
+
+/// `AMD::AntiLag2DX12::Context` — exact C++ x64 layout, because FidelityFX's
+/// `amd_fidelityfx_framegeneration_dx12.dll` dereferences the pointer passed
+/// via `IID_IFfxAntiLag2Data`.
+#[repr(C)]
+struct AntiLag2Context {
+    api: *mut c_void,
+    enabled: bool,
+    max_fps: u32,
+}
+
+/// `AMD::AntiLag2DX12::APIData_v1`.
+#[repr(C)]
+struct AntiLag2DataV1 {
+    size: u32,
+    version: u32,
+    mode: u32,
+    control_str: *const u8,
+    control_str_len: u32,
+    max_fps: u32,
+}
+
+/// `AMD::AntiLag2DX12::APIData_v2`.
+#[repr(C)]
+struct AntiLag2DataV2 {
+    size: u32,
+    version: u32,
+    flags: u32,
+    frame_idx: u64,
+    reserved: [u64; 19],
+}
+
+/// `AntiLag2Data` passed to `IDXGISwapChain::SetPrivateData(IID_IFfxAntiLag2Data, ...)`.
+#[repr(C)]
+struct FfxAntiLag2Data {
+    context: *mut AntiLag2Context,
+    enabled: bool,
+    _pad: [u8; 7],
+}
+
+const ANTILAG2_FLAG_SIGNAL_FG_FRAME_TYPE: u32 = 1 << 2;
+const ANTILAG2_FLAG_IS_INTERPOLATED: u32 = 1 << 3;
+const ANTILAG2_FLAG_SIGNAL_END_OF_FRAME: u32 = 1 << 5;
+
+const _: () = assert!(
+    size_of::<SleepMode>() == 44
+        && size_of::<Marker>() == 88
+        && size_of::<AntiLag2Context>() == 16
+        && size_of::<AntiLag2DataV1>() == 32
+        && size_of::<AntiLag2DataV2>() == 176
+        && size_of::<FfxAntiLag2Data>() == 16
+);
 
 /// A structure's version word: its size, and version 1 above it.
 const fn version<T>() -> u32 {
@@ -114,15 +183,51 @@ enum Kind {
     PresentEnd = 5,
 }
 
+/// Calls `IAmdExtAntiLagApi::UpdateAntiLagState(this, data)` (vtable slot 3).
+///
+/// # Safety
+/// `api` must be a live `IAmdExtAntiLagApi*` returned by `AmdExtD3DCreateInterface`.
+unsafe fn antilag2_call(api: *mut c_void, data: *mut c_void) -> i32 {
+    let vtbl = unsafe { *(api as *const *const *const c_void) };
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = unsafe { std::mem::transmute(*vtbl.add(3)) };
+    unsafe { f(api, data) }
+}
+
+/// Calls `IUnknown::Release(this)` (vtable slot 2).
+unsafe fn com_release(obj: *mut c_void) -> u32 {
+    let vtbl = unsafe { *(obj as *const *const *const c_void) };
+    let f: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(*vtbl.add(2)) };
+    unsafe { f(obj) }
+}
+
+/// Pinned heap pointer to `AMD::AntiLag2DX12::Context` (lives as long as the host D3D12 device).
+struct AntiLag2Handle {
+    ctx: *mut AntiLag2Context,
+}
+
+// SAFETY: `ctx.api` is immutable after initialization; `UpdateAntiLagState` is
+// documented by AMD's Anti-Lag 2 SDK to be invoked concurrently from game
+// update (`Update`) and render/present (`MarkEndOfFrameRendering`,
+// `SetFrameGenFrameType`) threads; mode updates are serialized by `GIVING`.
+unsafe impl Send for AntiLag2Handle {}
+unsafe impl Sync for AntiLag2Handle {}
+
+enum Backend {
+    /// Through Streamline (`crate::slfg`, whose frame generation needs its Reflex).
+    Streamline,
+    /// Direct NVIDIA NVAPI (`nvapi64.dll`).
+    NvApi {
+        device: usize,
+        set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
+        sleep: unsafe extern "C" fn(*mut c_void) -> i32,
+        marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    },
+    /// AMD Radeon Anti-Lag 2.0 DX12 (`amdxc64.dll` -> `IAmdExtAntiLagApi`).
+    AntiLag2(AntiLag2Handle),
+}
+
 struct Api {
-    /// Through Streamline (`crate::slfg`, whose frame generation needs its
-    /// Reflex): the NVAPI fields are not used.
-    streamline: bool,
-    /// The host device (it lives as long as the process), as NVAPI takes it.
-    device: usize,
-    set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
-    sleep: unsafe extern "C" fn(*mut c_void) -> i32,
-    marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    backend: Backend,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -160,6 +265,9 @@ pub fn status() -> String {
         Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
         _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
             larp_core::i18n::text("status.reflex_refused").to_owned()
+        }
+        Some(Ok(Api { backend: Backend::AntiLag2(_), .. })) if ACTIVE.load(Relaxed) => {
+            "AMD Anti-Lag 2 (Alt+Shift+L)".to_owned()
         }
         _ => String::new(),
     }
@@ -201,65 +309,158 @@ fn give(wanted: u8) {
             }
             false
         }
-        Some(Ok(api)) => {
-            let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
-            } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
-            };
-            if status != 0 {
-                tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
-                false
-            } else if on {
-                tracing::info!(
-                    boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
-                );
-                true
-            } else {
-                tracing::info!("Reflex: low latency mode off");
-                false
+        Some(Ok(api)) => match &api.backend {
+            Backend::Streamline => {
+                let boost = wanted == Mode::Boost as u8;
+                let status = crate::slfg::reflex_set(u32::from(on) + u32::from(boost));
+                if status != 0 {
+                    tracing::warn!(status, "Reflex: Streamline refused the low latency mode");
+                    false
+                } else if on {
+                    tracing::info!(
+                        boost,
+                        "Reflex: low latency mode on (Streamline); the update thread sleeps before each game tick"
+                    );
+                    true
+                } else {
+                    tracing::info!("Reflex: low latency mode off (Streamline)");
+                    false
+                }
             }
-        }
+            Backend::NvApi { device, set_sleep_mode, .. } => {
+                let boost = wanted == Mode::Boost as u8;
+                let mut mode = SleepMode {
+                    version: version::<SleepMode>(),
+                    low_latency: u8::from(on),
+                    boost: u8::from(boost),
+                    minimum_interval_us: 0,
+                    use_markers: 1,
+                    use_min_queue_time: 0,
+                    reserved: [0; 30],
+                };
+                // SAFETY: the host device and a structure of the version it
+                // names. The mode is the device's: a swap chain made later
+                // takes it.
+                let status = unsafe { set_sleep_mode(*device as *mut c_void, &mut mode) };
+                if status != 0 {
+                    tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
+                    false
+                } else if on {
+                    tracing::info!(
+                        boost,
+                        "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    );
+                    true
+                } else {
+                    tracing::info!("Reflex: low latency mode off");
+                    false
+                }
+            }
+            Backend::AntiLag2(al2) => {
+                let max_fps = antilag2_max_fps();
+                let mut data = AntiLag2DataV1 {
+                    size: size_of::<AntiLag2DataV1>() as u32,
+                    version: 1,
+                    mode: if on { 1 } else { 2 },
+                    control_str: std::ptr::null(),
+                    control_str_len: 0,
+                    max_fps,
+                };
+                // SAFETY: serialized by `GIVING`; `al2.ctx` is a valid pinned
+                // `AMD::AntiLag2DX12::Context` whose `api` is live.
+                let hr = unsafe {
+                    (*al2.ctx).enabled = on;
+                    (*al2.ctx).max_fps = max_fps;
+                    antilag2_call((*al2.ctx).api, (&raw mut data).cast())
+                };
+                if hr < 0 {
+                    tracing::warn!(hr = format_args!("{hr:#x}"), "AMD Anti-Lag 2: UpdateAntiLagState(v1) refused");
+                    false
+                } else if on {
+                    tracing::info!(
+                        max_fps,
+                        "AMD Anti-Lag 2: low latency mode on; the update thread sleeps before each game tick (Alt+Shift+L for AMD latency overlay, Right Ctrl to compare)"
+                    );
+                    true
+                } else {
+                    tracing::info!("AMD Anti-Lag 2: low latency mode off");
+                    false
+                }
+            }
+        },
     };
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
+}
+
+fn antilag2_disabled() -> bool {
+    std::env::var("LARP_ANTILAG2")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn antilag2_max_fps() -> u32 {
+    std::env::var("LARP_ANTILAG2_MAX_FPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn load_antilag2(host: &crate::host::Host) -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    if antilag2_disabled() {
+        return Err("disabled by LARP_ANTILAG2=0".into());
+    }
+    let name: Vec<u16> = "amdxc64.dll\0".encode_utf16().collect();
+    // SAFETY: terminated UTF-16 module name; `amdxc64.dll` is already loaded by D3D12 on AMD GPUs.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        return Err("amdxc64.dll not loaded (not an AMD DX12 driver)".into());
+    }
+    // SAFETY: live module handle and terminated export name.
+    let create_fn = unsafe { GetProcAddress(module, c"AmdExtD3DCreateInterface".as_ptr().cast()) }
+        .ok_or("amdxc64.dll has no AmdExtD3DCreateInterface")?;
+    type CreateInterface = unsafe extern "C" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+    let create: CreateInterface = unsafe { std::mem::transmute(create_fn) };
+    let mut raw_api: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live host ID3D12Device* and valid IID / out-pointer.
+    let hr = unsafe { create(host.device.as_raw(), &IID_IAMD_EXT_ANTILAG_API, &mut raw_api) };
+    if hr != 0 || raw_api.is_null() {
+        return Err(format!("AmdExtD3DCreateInterface(IAmdExtAntiLagApi) failed ({hr:#x})"));
+    }
+    // Match `AMD::AntiLag2DX12::Initialize`: initialize with mode=2 (disabled) first.
+    let mut init_data = AntiLag2DataV1 {
+        size: size_of::<AntiLag2DataV1>() as u32,
+        version: 1,
+        mode: 2,
+        control_str: std::ptr::null(),
+        control_str_len: 0,
+        max_fps: 0,
+    };
+    let hr = unsafe { antilag2_call(raw_api, (&raw mut init_data).cast()) };
+    if hr != 0 {
+        unsafe { com_release(raw_api) };
+        return Err(format!("AMD Anti-Lag 2 init failed ({hr:#x})"));
+    }
+    let ctx = Box::into_raw(Box::new(AntiLag2Context { api: raw_api, enabled: false, max_fps: 0 }));
+    tracing::info!("AMD Anti-Lag 2: initialized via amdxc64.dll (IAmdExtAntiLagApi)");
+    Ok(Api { backend: Backend::AntiLag2(AntiLag2Handle { ctx }) })
 }
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
-        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
-            -1
-        }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api { backend: Backend::Streamline });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
     if module.is_null() {
-        return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
+        return match load_antilag2(host) {
+            Ok(api) => Ok(api),
+            Err(al2_why) => Err(format!("no nvapi64.dll; AMD Anti-Lag 2 unavailable ({al2_why})")),
+        };
     }
     // SAFETY: a loaded module and a terminated name.
     let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
@@ -291,9 +492,19 @@ fn load() -> Result<Api, String> {
     // SAFETY: NVAPI's initialisation, which takes nothing.
     let status = unsafe { initialize() };
     if status != 0 {
-        return Err(format!("NvAPI_Initialize: status {status}"));
+        return match load_antilag2(host) {
+            Ok(api) => Ok(api),
+            Err(_) => Err(format!("NvAPI_Initialize: status {status}")),
+        };
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api {
+        backend: Backend::NvApi {
+            device: host.device.as_raw() as usize,
+            set_sleep_mode,
+            sleep,
+            marker,
+        },
+    })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -347,15 +558,89 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
-    if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
-            REFUSED.fetch_add(1, Relaxed);
+    match &api.backend {
+        Backend::Streamline => {
+            if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+                REFUSED.fetch_add(1, Relaxed);
+            }
         }
-        return;
+        Backend::NvApi { device, marker, .. } => {
+            let mut m = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
+            // SAFETY: the host device and a structure of the version it names.
+            if unsafe { marker(*device as *mut c_void, &mut m) } != 0 {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+        }
+        Backend::AntiLag2(al2) => {
+            // Anti-Lag 2 needs `MarkEndOfFrameRendering` once the main rendering
+            // workload has been submitted, right before Present (required with FG,
+            // harmless without).
+            if matches!(kind, Kind::SubmitEnd) {
+                let mut v2 = AntiLag2DataV2 {
+                    size: size_of::<AntiLag2DataV2>() as u32,
+                    version: 2,
+                    flags: ANTILAG2_FLAG_SIGNAL_END_OF_FRAME,
+                    frame_idx: 0,
+                    reserved: [0; 19],
+                };
+                // SAFETY: live pinned AntiLag2Context.
+                let hr = unsafe { antilag2_call((*al2.ctx).api, (&raw mut v2).cast()) };
+                if hr < 0 {
+                    REFUSED.fetch_add(1, Relaxed);
+                }
+            }
+        }
     }
-    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
-    // SAFETY: the host device and a structure of the version it names.
-    if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
+}
+
+/// Pokes `IID_IFfxAntiLag2Data` into `swap_chain`'s private data so AMD's
+/// FidelityFX 3.1.1+ swap-chain proxy (`LARP_FSR_PROXY=1`) automatically calls
+/// `SetFrameGenFrameType` for each real and interpolated frame.
+pub(crate) fn sync_fsr_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let Some(Ok(Api { backend: Backend::AntiLag2(al2), .. })) = API.get() else {
+        return;
+    };
+    let data = FfxAntiLag2Data {
+        context: al2.ctx,
+        enabled: ACTIVE.load(Relaxed),
+        _pad: [0; 7],
+    };
+    // SAFETY: live swap chain and valid 16-byte `FfxAntiLag2Data` struct whose
+    // `context` pointer lives for the process lifetime.
+    if let Err(e) = unsafe {
+        swap_chain.SetPrivateData(
+            &IID_IFFX_ANTILAG2_DATA,
+            size_of::<FfxAntiLag2Data>() as u32,
+            (&raw const data).cast(),
+        )
+    } {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(error = %e, "AMD Anti-Lag 2: SetPrivateData(IID_IFfxAntiLag2Data) failed");
+        }
+    }
+}
+
+/// Informs Anti-Lag 2 whether the frame about to be presented is interpolated
+/// (used when frame generation runs *without* the FidelityFX swap-chain proxy,
+/// e.g. MVFG or non-proxy FSR).
+pub(crate) fn set_fg_frame_type(interpolated: bool) {
+    let Some(api) = api() else { return };
+    let Backend::AntiLag2(al2) = &api.backend else { return };
+    let mut flags = ANTILAG2_FLAG_SIGNAL_FG_FRAME_TYPE;
+    if interpolated {
+        flags |= ANTILAG2_FLAG_IS_INTERPOLATED;
+    }
+    let mut v2 = AntiLag2DataV2 {
+        size: size_of::<AntiLag2DataV2>() as u32,
+        version: 2,
+        flags,
+        frame_idx: 0,
+        reserved: [0; 19],
+    };
+    // SAFETY: live pinned AntiLag2Context.
+    let hr = unsafe { antilag2_call((*al2.ctx).api, (&raw mut v2).cast()) };
+    if hr < 0 {
         REFUSED.fetch_add(1, Relaxed);
     }
 }
@@ -368,11 +653,18 @@ pub fn tick_begin() {
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+        let refused = match &api.backend {
+            Backend::Streamline => crate::slfg::reflex_sleep(frame) != 0,
+            Backend::NvApi { device, sleep, .. } => {
+                // SAFETY: the host device.
+                unsafe { sleep(*device as *mut c_void) != 0 }
+            }
+            Backend::AntiLag2(al2) => {
+                // Calling `UpdateAntiLagState(nullptr)` inserts the driver's
+                // latency-reducing delay (`S_OK` = 0 and `S_FALSE` = 1 both succeed).
+                let hr = unsafe { antilag2_call((*al2.ctx).api, std::ptr::null_mut()) };
+                hr != 0 && hr != 1
+            }
         };
         if refused {
             REFUSED.fetch_add(1, Relaxed);
