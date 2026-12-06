@@ -46,10 +46,29 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, OverrideVersion, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+/// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: allows the proxy's
+/// frame generation to run on FidelityFX's async compute queue when
+/// `Configure::allow_async` is true (port of ReVIctory PR #87).
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+
+/// `LARP_FSR_FG_ASYNC` (default on when `LARP_FSR_PROXY=1`; set `0` to keep
+/// interpolation in line on the graphics queue).
+fn async_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_FSR_FG_ASYNC").is_none_or(|v| v != "0");
+        tracing::info!(
+            enabled = on,
+            "FSR proxy: async compute workloads {}",
+            if on { "enabled (LARP_FSR_FG_ASYNC=1)" } else { "disabled (LARP_FSR_FG_ASYNC=0)" }
+        );
+        on
+    })
+}
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
@@ -325,7 +344,7 @@ impl Context {
             generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
             generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: proxy && async_enabled(),
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: if proxy { 0 } else { NO_SWAP_CHAIN },
             only_generated: false,
@@ -490,11 +509,16 @@ impl Proxy {
         f: &Frame,
         flags: u32,
     ) -> Result<(), String> {
+        let flags = flags | ASYNC_WORKLOAD_SUPPORT;
         let key = ProxyKey { size: f.size, render: f.render, format: f.format, flags };
         if self.generator.as_ref().is_none_or(|(current, _)| *current != key) {
             self.disable(f.swap_chain);
             let context = Context::make(ffx::Library::Amd, f.size, f.format, f.render, flags)?;
-            tracing::info!(provider = %context.provider, "FSR proxy: generator created");
+            tracing::info!(
+                provider = %context.provider,
+                async_compute = async_enabled(),
+                "FSR proxy: generator created"
+            );
             self.generator = Some((key, context));
         }
         self.armed = true;
