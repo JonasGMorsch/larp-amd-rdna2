@@ -1530,9 +1530,11 @@ pub(crate) fn let_go_idle() {
         return;
     }
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut vram_tight = false;
     if let Some(f) = crate::cardmem::figures()
         && f.budget > 0
     {
+        vram_tight = f.used + f.reserve() >= f.target();
         let threshold_80 = f.budget / 10 * 8;
         let threshold_90 = f.budget / 10 * 9;
         if f.used >= threshold_90 || f.used > f.target() {
@@ -1541,6 +1543,7 @@ pub(crate) fn let_go_idle() {
             idle_ms = idle_ms.min(500);
         }
     }
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1553,9 +1556,10 @@ pub(crate) fn let_go_idle() {
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
+                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
