@@ -809,6 +809,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::memory::sweep_idle();
+    crate::descriptor::sweep_stale_kept();
     crate::poolheap::reclaim_stale();
     crate::rt::prune_live();
     crate::pieces::sweep_idle();
