@@ -89,6 +89,10 @@ $env:LARP_AUDIO_LOCK = '1'
 # $env:LARP_MEM_LOG = '1'
 # RAGE 9 GPU shadow trim & PostFX (byte-checked opt-in):
 $env:LARP_SHADOW_CASCADES = '3'
+# Host ray tracing off by default since 1.3.1: every ray the game traces misses, no RT structure is
+# built (RX 6650 XT: 34.2 fps / p99 31.6 ms against 30.8 / 35.9 with it on, see the README).
+# Comment this line out to bring RT shadows/reflections/GI back:
+$env:LARP_RT = 'off'
 # LARP_VIGNETTE left unset so F10 controls the vignette (uncomment to force it off):
 # $env:LARP_VIGNETTE = '0'
 # Optional: uncomment if you see horizontal screen tearing (e.g. non-FreeSync or above monitor Hz):

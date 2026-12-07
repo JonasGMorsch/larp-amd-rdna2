@@ -47,6 +47,11 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 - **RDNA 2 defaults for three upstream ports** — `#1001` uniform loads, `#905` descriptor sweep and
   `#1143` FTZ/DAZ are opt-in here (measured slower on an RX 6650 XT at a fixed save point); the
   `#905` sweep never nulls a slot to a view of another type.
+- **`LARP_RT=off` hang on RDNA 2 (`0x887A0006`)** — with ray tracing off every ray query traced an
+  empty top-level structure of no instances, which hung the RX 6650 XT a few seconds into the world
+  (GPU timeout, no page fault in DRED). The stand-in top level now holds one instance no ray can
+  reach; `LARP_RT_EMPTY_TOP=0` restores the old one. **Ray tracing is off by default in the
+  package's `launch.ps1` since 1.3.1** (comment the line out to turn it back on).
 - **`LARP_STATIC_ROOT_DATA=1` (opt-in, not tested in game)** — port of SpaYco/OceanDrive `4a03cec`
   limited to root CBV/SRV descriptors; off by default because it changes every root signature.
 
@@ -84,7 +89,7 @@ It is not affiliated with or endorsed by the game's developer or publisher, Micr
 | [gamingwithhomie/larp#667](https://github.com/gamingwithhomie/larp/pull/667) | snakeed | Lock-free DirectStorage enqueue, kept read buffers, `LARP_DSTORAGE_IO` |
 | [gamingwithhomie/larp#668](https://github.com/gamingwithhomie/larp/pull/668) | snakeed | 2M view heap (`heap-2097152`) and integer view marks (`LARP_VIEW_HEAP=1m` fallback) |
 | [gamingwithhomie/larp#669](https://github.com/gamingwithhomie/larp/pull/669) | snakeed | Survive driver compiler crashes on pipeline worker threads |
-| [gamingwithhomie/larp#676](https://github.com/gamingwithhomie/larp/pull/676) | ajcorrea | `LARP_RT=off\|hardware` switch (note: `off` hangs RX 6650 XT with `0x887A0006`) |
+| [gamingwithhomie/larp#676](https://github.com/gamingwithhomie/larp/pull/676) | ajcorrea | `LARP_RT=off\|hardware` switch (`off` is the default here since 1.3.1, after our empty-structure fix) |
 | [gamingwithhomie/larp#687](https://github.com/gamingwithhomie/larp/pull/687) | MoonYueya | Coalesce concurrent shader cache misses |
 | [gamingwithhomie/larp#709](https://github.com/gamingwithhomie/larp/pull/709) | deebsy | Fix range allocator slot-ensure race (long-session freeze, `-1` link crash) |
 | [gamingwithhomie/larp#710](https://github.com/gamingwithhomie/larp/pull/710) | XG2020 | Fix conflicting writes to shadow tile flags |
@@ -148,18 +153,20 @@ The commit that brought each change in names the pull request it came from. Upst
 is kept in the git history.
 
 ### Measured on the RX 6650 XT (Series S, 1080p FSR Quality + FG 2×)
+- **1.3.1, ray tracing off (the new default):** same fixed save point and window: **34.2 fps**
+  average (28.9 ms median frame, 99th percentile 31.6 ms, ~6.2k draws), against 30.8 fps / 35.9 ms
+  with ray tracing on (1.3). One run each; the RT-off run was on our local build, which has the
+  same fix plus later commits not in this release.
 - **1.3 (same code as the build played locally):** fixed save point, standing still, 120 s window
   30 s after entering the world: **30.8 fps** average (32.5 ms median frame, 99th percentile
   35.9 ms, ~5.0k draws). The build before the `#1347` deadlock fix measured 28.6 fps / 39.3 ms at
   ~5.7k draws; one run each, so treat the difference as unconfirmed. Coming from 1.2, the first
   start compiles nearly every pipeline again (about 20 minutes here with an empty driver cache).
-  `LARP_RT=off` now has `1a4d2dc` (an RDNA 2 world-entry crash fix) but is still not tested here.
 - **1.2 (all changes together, `LARP_HEAP_MB=32`, `LARP_TEX_BLOCK_MB=16`, `LARP_KEEP_USED_MAX=4096`):**
   `29.2–31.1 fps` (`32.1–34.2 ms`) at ~7.5k draws, `28.0 fps` (`35.7 ms`) at ~9.8k draws (+1.6 to
   +2.3 fps base over 1.1 in the same scenes); longest frame `39.7–43.0 ms`; free heap space dropped
   from `685 MB` to `368 MB` (`276 MB` outdoors) and shared memory from `0.7 GB` to `0.5 GB`.
-  Note: `LARP_RT=off` (`#676`) triggers `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) shortly after
-  entering the world on RX 6650 XT — leave host ray tracing enabled on RDNA 2.
+  (At the time `LARP_RT=off` hung the RX 6650 XT on world entry; fixed in 1.3.1.)
 - **1.0 baseline (before the 1.1 and 1.2 ports):** 1% low 112 ms, 0.1% low 388 ms, longest frame
   434 ms (up to 6,519 ms before); free heap space 1.1 GB → 662 MB; FSR frame generation on async
   compute: 28.5–31 fps base vs 19.8–21.4 fps without it, in the open world.
