@@ -56,6 +56,9 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+/// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: the proxy's generator
+/// may run on FidelityFX's async compute queue ([`proxy_flags`]).
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -69,6 +72,58 @@ const REGISTER_UI_RESOURCE: u64 = 0x0003_0002;
 const CREATE_SWAP_CHAIN: u64 = 0x0003_0006;
 const WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
 const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12`.
+const SWAP_CHAIN_KEY_VALUE: u64 = 0x0003_0008;
+/// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`: `ptr` is a [`PacingTuning`].
+const KEY_FRAME_PACING_TUNING: u64 = 2;
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
+#[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning`.
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+const _: () = assert!(size_of::<KeyValue>() == 40);
+const _: () = assert!(size_of::<PacingTuning>() == 20);
+
+/// The proxy's pacing: its threads wait on its fences (WaitForSingleObject)
+/// and sleep between short spins, instead of the SDK's default of spinning.
+/// (An xperf found its interpolation and presenter threads polling
+/// QueryPerformanceCounter at 0.72 of a core; ReVictory's 4K trace had them at
+/// 93% and 54% of a core. ReVictory community-next f3b48151; on a Xeon E5-2696
+/// v3 it freed ~1 core at the same frame rate.) The SDK's defaults otherwise:
+/// 0.1 ms margin, 0.1 variance, 2 spins.
+fn pacing_tuning() -> PacingTuning {
+    PacingTuning {
+        safety_margin_ms: 0.1,
+        variance_factor: 0.1,
+        allow_hybrid_spin: true,
+        hybrid_spin_time: 2,
+        allow_wait_for_single_object_on_fence: true,
+    }
+}
+
+/// Creation flags of the proxy's generator: with async workload support, so
+/// generation runs on FidelityFX's async compute queue beside the next frame's
+/// drawing (ReVictory #87: the card stood idle ~2.5 ms a frame waiting for the
+/// interpolation on the drawing queue).
+fn proxy_flags(flags: u32) -> u32 {
+    flags | ASYNC_WORKLOAD_SUPPORT
+}
 
 /// `FfxApiUiCompositionFlags`: premultiplied alpha (`planes.rs` uses `ONE`, `INV_SRC_ALPHA`)
 /// and synchronous internal copy inside `Present()` so our UI surface stays safe to reuse.
@@ -376,7 +431,7 @@ impl Context {
             present_callback: std::ptr::null(), present_callback_context: std::ptr::null_mut(),
             generation_callback: if proxy { proxy_generate as *const c_void } else { std::ptr::null() },
             generation_callback_context: if proxy { self.handle } else { std::ptr::null_mut() },
-            enabled: true, allow_async: false, hudless, flags, only_generated: false, rect, frame,
+            enabled: true, allow_async: proxy, hudless, flags, only_generated: false, rect, frame,
         };
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
@@ -604,6 +659,7 @@ impl Proxy {
             offered = ?names,
             "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via LARP_FSR_PROXY=1; unset or 0 for manual pacer)"
         );
+        wait_instead_of_spinning(&mut proxy.handle);
         Some((chain, proxy))
     }
 
@@ -626,7 +682,7 @@ impl Proxy {
             return Ok(None);
         }
         self.disable(swap_chain);
-        let context = Context::make(ffx::Library::Amd, size, format, render, flags)?;
+        let context = Context::make(ffx::Library::Amd, size, format, render, proxy_flags(flags))?;
         let info = (context.provider.clone(), context.memory);
         self.generator = Some((key, context));
         Ok(Some(info))
@@ -791,5 +847,44 @@ mod tests {
             assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
             assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
         }
+    }
+}
+
+/// Tells the proxy swap chain `handle` to wait instead of spinning ([`pacing_tuning`]).
+fn wait_instead_of_spinning(handle: &mut ffx::Context) {
+    let Some(api) = ffx::api(ffx::Library::Amd) else {
+        return;
+    };
+    let mut tuning = pacing_tuning();
+    let kv = KeyValue {
+        header: Header::new(SWAP_CHAIN_KEY_VALUE),
+        key: KEY_FRAME_PACING_TUNING,
+        u64: 0,
+        ptr: (&raw mut tuning).cast(),
+    };
+    // SAFETY: the live swap chain context; the tuning is read during the call.
+    let code = unsafe { (api.configure)(handle, &kv.header) };
+    if code == OK {
+        tracing::info!("FSR proxy: the swap chain's threads wait on its fences instead of spinning");
+    } else {
+        tracing::warn!(code, "FSR proxy: the swap chain refused the pacing tuning");
+    }
+}
+
+#[cfg(test)]
+mod proxy_async_tests {
+    use super::*;
+
+    #[test]
+    fn the_proxy_generator_may_run_on_async_compute() {
+        assert_eq!(proxy_flags(DEPTH_INVERTED) & ASYNC_WORKLOAD_SUPPORT, ASYNC_WORKLOAD_SUPPORT);
+        assert_eq!(proxy_flags(DEPTH_INVERTED) & DEPTH_INVERTED, DEPTH_INVERTED, "the other flags kept");
+    }
+
+    #[test]
+    fn the_proxy_threads_wait_on_fences_instead_of_spinning() {
+        let t = pacing_tuning();
+        assert!(t.allow_wait_for_single_object_on_fence && t.allow_hybrid_spin);
+        assert_eq!((t.safety_margin_ms, t.variance_factor, t.hybrid_spin_time), (0.1, 0.1, 2));
     }
 }
