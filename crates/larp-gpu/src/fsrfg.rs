@@ -5,18 +5,19 @@
 //! of the title's.
 //!
 //! On native Windows AMD GPUs with SDR output (`DXGI_FORMAT_R8G8B8A8_UNORM`,
-//! without Streamline), AMD's FidelityFX DX12 proxy swap chain
-//! (`LARP_FSR_PROXY`, default-on on native Windows AMD unless `0`/`off`/`false`,
-//! opt-in via `1`/`on`/`true` elsewhere) runs the generation callback and paces
-//! rendered and generated frames using its own presentation queue and GPU
-//! timestamps (`frame-interpolation-swap-chain`). Separate overlay planes are
+//! without Streamline), opting in with `LARP_FSR_PROXY=1` (default-off on
+//! `main` pending cross-generation RDNA 2 / RDNA 4 soak reports; always off on
+//! non-AMD GPUs and Wine/Proton) enables AMD's FidelityFX DX12 proxy swap chain
+//! (`frame-interpolation-swap-chain`), which runs the generation callback and
+//! paces rendered and generated frames using its own presentation queue and GPU
+//! timestamps. When proxy mode is active, separate overlay planes are
 //! registered via `RegisterUiResource` (`LARP_FSR_PROXY_UI`, default-on unless
 //! `0`/`off`/`false`) so optical flow sees the HUD-less scene and AMD's proxy
 //! composites the premultiplied-alpha UI onto both generated and real frames.
 //!
-//! Otherwise (with `LARP_FSR_PROXY=0`, non-AMD/Wine by default, HDR output,
-//! exposure/aspect scaling, window size mismatch, or DittoSR), it falls back to
-//! manual driving (`frame-interpolation-api.md`, "Dispatch frame generation"):
+//! Otherwise (by default, on non-AMD/Wine, HDR output, exposure/aspect scaling,
+//! window size mismatch, or DittoSR), it falls back to manual driving
+//! (`frame-interpolation-api.md`, "Dispatch frame generation"):
 //! the configuration and preparation name
 //! `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` (the generation has
 //! no flags), and [`crate::dlssfg`]'s pacer shows the pictures.
@@ -74,7 +75,17 @@ const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
 const UI_PREMUL_ALPHA: u32 = 1 << 0;
 const UI_DOUBLE_BUFFER: u32 = 1 << 1;
 
-/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
+/// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0): packed `u32` header
+/// ABI version telling the runtime which C struct layout these descriptors
+/// match (`ffxCreateContextDescFrameGenerationSwapChainVersionDX12`,
+/// `SWAP_CHAIN_VERSION`).
+///
+/// Just like [`HEADERS_VERSION`] (4.0.2) in [`Context::make`] pairs with FSR
+/// frame-generation provider 3.1.6/3.1.7 on RDNA 2/3, this constant identifies
+/// our compile-time header layout — **not** the runtime provider `versionId`.
+/// Provider selection uses a separate chained [`ffx::OverrideVersion`]
+/// (`FFX_API_DESC_TYPE_OVERRIDE_VERSION = 5`) carrying the opaque `u64` ID
+/// returned by [`ffx::versions`].
 const SWAP_CHAIN_HEADERS_VERSION: u32 = 4 << 22;
 
 /// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
@@ -202,6 +213,8 @@ const _: () = {
     assert!(std::mem::size_of::<Generate>() == 312);
     assert!(std::mem::size_of::<SwapChainDesc>() == 64);
     assert!(std::mem::size_of::<RegisterUiDesc>() == 72);
+    assert!(std::mem::size_of::<CreateVersion>() == 24);
+    assert!(std::mem::size_of::<ffx::OverrideVersion>() == 24);
 };
 
 /// The context's creation flags for these inputs and pictures; a context
@@ -458,15 +471,19 @@ unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32
     result
 }
 
-/// Resolves `LARP_FSR_PROXY`: default-on on native Windows AMD GPUs, default-off
-/// on non-AMD GPUs and Wine/Proton (keeps Windows NVIDIA stable untouched), with
-/// explicit `1`/`on`/`true`/`yes` and `0`/`off`/`false`/`no` overrides.
+/// Resolves `LARP_FSR_PROXY`: strictly gated to native Windows AMD GPUs
+/// (`is_amd && !on_wine`) and **opt-in** (`default off`) until RDNA 2 and
+/// RDNA 4 soak reports join the existing RDNA 3 soak. Accepts `1`/`on`/`true`/`yes`
+/// on native Windows AMD; non-AMD GPUs and Wine/Proton always stay on the manual
+/// pacer.
 fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
-    match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
-        Some("1" | "on" | "true" | "yes") => true,
-        _ => is_amd && !on_wine,
+    if !is_amd || on_wine {
+        return false;
     }
+    matches!(
+        setting.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
 }
 
 fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
@@ -486,13 +503,28 @@ pub(crate) fn proxy_ui_enabled() -> bool {
     })
 }
 
-/// Picks a DX12 swap-chain provider version (`4.0.x` on RDNA 4, else newest).
+/// Picks a DX12 swap-chain provider `(version_id, name)` from `offered`
+/// (`4.x` on RDNA 4, else newest — e.g. `3.1.7` on RDNA 2/3).
 fn pick_swap_chain_version(offered: &[(u64, String)]) -> Option<(u64, &str)> {
     offered
         .iter()
-        .find(|(_, n)| n == "4.0.0" || n.starts_with("4.0."))
+        .find(|(_, n)| n.starts_with("4."))
         .or_else(|| offered.first())
         .map(|(id, name)| (*id, name.as_str()))
+}
+
+/// Builds the two FidelityFX version descriptors chained onto `SwapChainDesc`:
+/// - `CreateVersion` (`SWAP_CHAIN_VERSION`): always carries the compile-time
+///   header ABI constant [`SWAP_CHAIN_HEADERS_VERSION`] (`4.0.0`), never the
+///   opaque 64-bit provider ID.
+/// - [`ffx::OverrideVersion`] (`OVERRIDE_VERSION`): passes the exact `u64`
+///   provider ID selected by [`pick_swap_chain_version`] so the loader creates
+///   that provider (`4.x` on RDNA 4, `3.1.7` on earlier GPUs).
+fn swap_chain_version_descs(offered: &[(u64, String)]) -> Option<(CreateVersion, ffx::OverrideVersion, &str)> {
+    let (picked_id, picked_name) = pick_swap_chain_version(offered)?;
+    let header_version = CreateVersion { header: Header::new(SWAP_CHAIN_VERSION), version: SWAP_CHAIN_HEADERS_VERSION };
+    let override_version = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: picked_id };
+    Some((header_version, override_version, picked_name))
 }
 
 #[derive(PartialEq, Eq)]
@@ -535,14 +567,14 @@ impl Proxy {
         }
         let api = ffx::api(ffx::Library::Amd)?;
         let offered = ffx::versions(ffx::Library::Amd, CREATE_SWAP_CHAIN);
-        let (_, picked_name) = match pick_swap_chain_version(&offered) {
+        let (mut version, mut override_version, picked_name) = match swap_chain_version_descs(&offered) {
             Some(found) => found,
             None => {
                 tracing::info!("FSR proxy: FidelityFX runtime offers no DX12 swap-chain provider; using manual pacer");
                 return None;
             }
         };
-        let mut version = CreateVersion { header: Header::new(SWAP_CHAIN_VERSION), version: SWAP_CHAIN_HEADERS_VERSION };
+        version.header.next = &mut override_version.header;
         let mut output = std::ptr::null_mut();
         let mut request = SwapChainDesc {
             header: Header { kind: CREATE_SWAP_CHAIN, next: &mut version.header },
@@ -568,8 +600,9 @@ impl Proxy {
         let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
         tracing::info!(
             provider = %running,
+            picked = picked_name,
             offered = ?names,
-            "FSR proxy: AMD FidelityFX swap chain enabled (set LARP_FSR_PROXY=0 for manual pacer)"
+            "FSR proxy: AMD FidelityFX swap chain enabled (opt-in via LARP_FSR_PROXY=1; unset or 0 for manual pacer)"
         );
         Some((chain, proxy))
     }
@@ -701,31 +734,62 @@ impl Drop for Proxy {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_proxy_setting, pick_swap_chain_version};
+    use super::{
+        SWAP_CHAIN_HEADERS_VERSION, SWAP_CHAIN_VERSION, parse_proxy_setting, pick_swap_chain_version,
+        swap_chain_version_descs,
+    };
+    use crate::ffx;
 
     #[test]
-    fn pick_swap_chain_version_prefers_4_0_and_falls_back_to_newest() {
+    fn pick_swap_chain_version_prefers_4_x_and_falls_back_to_newest() {
         let both = vec![(1, "4.0.1".to_owned()), (2, "4.0.0".to_owned()), (3, "3.1.7".to_owned())];
         assert_eq!(pick_swap_chain_version(&both), Some((1, "4.0.1")));
+        let future = vec![(50, "4.1.0".to_owned()), (2, "4.0.0".to_owned())];
+        assert_eq!(pick_swap_chain_version(&future), Some((50, "4.1.0")));
+        let rdna4_reordered = vec![(3, "3.1.7".to_owned()), (2, "4.0.0".to_owned())];
+        assert_eq!(pick_swap_chain_version(&rdna4_reordered), Some((2, "4.0.0")));
         let rdna3 = vec![(9, "3.1.7".to_owned()), (10, "3.1.6".to_owned())];
         assert_eq!(pick_swap_chain_version(&rdna3), Some((9, "3.1.7")));
         assert_eq!(pick_swap_chain_version(&[]), None);
     }
 
     #[test]
-    fn proxy_setting_defaults_to_native_amd_and_honors_overrides() {
-        assert!(parse_proxy_setting(None, true, false));
+    fn swap_chain_version_descs_requests_3_1_7_provider_id_with_header_abi_intact() {
+        let rdna2_or_3 = vec![(0x0003_0001_0007, "3.1.7".to_owned()), (0x0003_0001_0006, "3.1.6".to_owned())];
+        let (header_ver, override_ver, name) = swap_chain_version_descs(&rdna2_or_3).expect("3.1.7 selected");
+        assert_eq!(name, "3.1.7");
+        // CreateVersion carries the compile-time header struct ABI (`4.0.0`), never the truncated provider ID.
+        assert_eq!(header_ver.header.kind, SWAP_CHAIN_VERSION);
+        assert_eq!(header_ver.version, SWAP_CHAIN_HEADERS_VERSION);
+        // ffxOverrideVersion carries the full opaque 64-bit provider versionId from QUERY_GET_VERSIONS.
+        assert_eq!(override_ver.header.kind, ffx::OVERRIDE_VERSION);
+        assert_eq!(override_ver.version_id, 0x0003_0001_0007);
+
+        let rdna4 = vec![(0x0003_0001_0007, "3.1.7".to_owned()), (0x0004_0000_0000, "4.0.0".to_owned())];
+        let (header_ver, override_ver, name) = swap_chain_version_descs(&rdna4).expect("4.0.0 selected");
+        assert_eq!(name, "4.0.0");
+        assert_eq!(header_ver.version, SWAP_CHAIN_HEADERS_VERSION);
+        assert_eq!(override_ver.version_id, 0x0004_0000_0000);
+
+        assert!(swap_chain_version_descs(&[]).is_none());
+    }
+
+    #[test]
+    fn proxy_setting_is_opt_in_and_native_amd_only() {
+        // Default off everywhere pending RDNA 2 / RDNA 4 soak coverage.
+        assert!(!parse_proxy_setting(None, true, false));
         assert!(!parse_proxy_setting(None, false, false));
         assert!(!parse_proxy_setting(None, true, true));
         assert!(!parse_proxy_setting(None, false, true));
-        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
-            assert!(!parse_proxy_setting(Some(off), true, false), "off={off}");
+        for off in ["", "   ", "0", " 0 ", "off", "OFF", "false", "no", "maybe"] {
+            assert!(!parse_proxy_setting(Some(off), true, false), "off={off:?}");
         }
+        // Opt-in enables only on native Windows AMD (`is_amd && !on_wine`).
         for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
-            assert!(parse_proxy_setting(Some(on), false, false), "on={on}");
-            assert!(parse_proxy_setting(Some(on), true, true), "on={on}");
+            assert!(parse_proxy_setting(Some(on), true, false), "on={on:?}");
+            assert!(!parse_proxy_setting(Some(on), false, false), "non-amd={on:?}");
+            assert!(!parse_proxy_setting(Some(on), true, true), "wine-amd={on:?}");
+            assert!(!parse_proxy_setting(Some(on), false, true), "wine-other={on:?}");
         }
-        assert!(parse_proxy_setting(Some(""), true, false));
-        assert!(!parse_proxy_setting(Some(""), false, false));
     }
 }
