@@ -14702,6 +14702,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if let Some(xefg) = p.xefg.as_mut() {
+                    xefg.order_after(&self.queues[crate::queues::GRAPHICS]);
                     xefg.present_starting();
                     let flags = present_flags();
                     let mut result = swap_chain.Present(0, flags);

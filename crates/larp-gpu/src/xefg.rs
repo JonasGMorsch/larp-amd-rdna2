@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
     D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device,
     ID3D12Fence, ID3D12Resource,
 };
@@ -551,6 +552,10 @@ pub(crate) struct Presentation {
     xell: Handle,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// With the interpolation on a compute queue of its own
+    /// (the default; `LARP_XEFG_QUEUE=graphics`: not): a fence the graphics queue signals
+    /// before each present and that queue waits for, and its last value.
+    after_graphics: Option<(ID3D12Fence, u64)>,
     completion: Completion,
     enabled: bool,
     ui_composition: bool,
@@ -576,6 +581,14 @@ impl Drop for Presentation {
     }
 }
 
+/// XeFG's interpolation runs on a compute queue of its own, where it
+/// overlaps the graphics queue's next frame. `LARP_XEFG_QUEUE=graphics`
+/// keeps it on the graphics queue (for comparing; a libxess_fg.dll build not
+/// in `xefg_lists::KNOWN` stays there too).
+fn on_compute_queue() -> bool {
+    !std::env::var("LARP_XEFG_QUEUE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("graphics"))
+}
+
 impl Presentation {
     pub(crate) fn create(
         factory: &IDXGIFactory2,
@@ -590,9 +603,56 @@ impl Presentation {
             INITIALIZATION_FAILED.store(true, Ordering::Release);
             return None;
         }
-        let proxy = Self::create_proxy(factory, device, queue, hwnd, desc);
+        // Its interpolation is compute passes, run on the queue it is given:
+        // on a compute queue they can overlap the graphics queue's next frame.
+        let own = on_compute_queue().then(|| {
+            // SAFETY: a live device.
+            unsafe {
+                device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                })
+            }
+            .map_err(|error| tracing::warn!(%error, "XeFG: no compute queue for its interpolation; on the graphics queue"))
+            .ok()
+        });
+        let proxy = own.flatten().and_then(|compute| {
+            // Before XeFG is made: the lists it runs on this queue must be
+            // COMPUTE ones (crate::xefg_lists), and a fence puts the queue
+            // behind the graphics queue before each present.
+            // SAFETY: a live device.
+            let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            if sdk().is_err() || !crate::xefg_lists::start(device) {
+                return None;
+            }
+            let Some((chain, mut made)) = Self::create_proxy(factory, device, &compute, hwnd, desc) else {
+                crate::xefg_lists::stop();
+                tracing::warn!("XeFG: not made with a compute queue; trying the graphics queue");
+                return None;
+            };
+            made.after_graphics = Some((fence, 0));
+            tracing::info!("XeFG: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=graphics: not)");
+            Some((chain, made))
+        });
+        let proxy = proxy.or_else(|| Self::create_proxy(factory, device, queue, hwnd, desc));
         INITIALIZATION_FAILED.store(proxy.is_none(), Ordering::Release);
         proxy
+    }
+
+    /// Before a present: with the interpolation on a compute queue, that
+    /// queue waits for everything sent to `graphics` so far (the frame and
+    /// the copies of its depth, motion vectors and picture it reads).
+    pub(crate) fn order_after(&mut self, graphics: &ID3D12CommandQueue) {
+        if let Some((fence, value)) = self.after_graphics.as_mut() {
+            *value += 1;
+            // SAFETY: live queues and fence of one device.
+            let fence: &ID3D12Fence = fence;
+            let ordered = unsafe { graphics.Signal(fence, *value).and_then(|()| self.queue.Wait(fence, *value)) };
+            if let Err(error) = ordered {
+                tracing::warn!(%error, "XeFG: the compute queue could not be put behind the graphics queue");
+            }
+        }
     }
 
     fn create_proxy(
@@ -648,6 +708,7 @@ impl Presentation {
             xell,
             queue: queue.clone(),
             fence,
+            after_graphics: None,
             completion: Completion::default(),
             enabled: false,
             ui_composition: false,
